@@ -1880,6 +1880,58 @@ def _save_settings(**values):
         pass
 
 
+# ── Self-update (via Git) ────────────────────────────────────────────────────
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _git(*args, timeout=40):
+    """Run a git command inside the pipeline folder; returns (ok, output)."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        r = subprocess.run(["git", "-C", APP_DIR, *args], capture_output=True,
+                           text=True, timeout=timeout, creationflags=flags)
+    except FileNotFoundError:
+        return False, "Git is not installed (get it from https://git-scm.com)."
+    except subprocess.TimeoutExpired:
+        return False, "Timed out - check your internet / VPN."
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+def check_for_update():
+    """Returns (state, text). state: 'current' | 'available' | 'error'.
+    For 'available', text is the new version number (or '')."""
+    ok, out = _git("rev-parse", "--is-inside-work-tree")
+    if not ok:
+        return "error", ("This copy was not installed with Git, so it can't self-update.\n"
+                         "Ask the pipeline owner for the GitHub link.\n\n" + out)
+    ok, out = _git("fetch", "--quiet")
+    if not ok:
+        return "error", "Could not reach GitHub:\n" + out
+    ok, out = _git("rev-list", "--count", "HEAD..@{u}")
+    if not ok:
+        return "error", "No update source is set for this copy:\n" + out
+    if out.strip() == "0":
+        return "current", ""
+    ok, ver = _git("show", "@{u}:VERSION")
+    return "available", ver.strip() if ok else ""
+
+
+def apply_update():
+    """Pull the latest version and refresh the Python packages. Returns (ok, text)."""
+    ok, out = _git("pull", "--ff-only", timeout=120)
+    if not ok:
+        return False, ("Update failed. If you edited files in this folder, "
+                       "ask the pipeline owner.\n\n" + out)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
+                        os.path.join(APP_DIR, "requirements.txt")],
+                       capture_output=True, text=True, timeout=600, creationflags=flags)
+    except Exception:
+        pass  # code is updated; packages can be refreshed with Update.bat
+    return True, out
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -1933,6 +1985,74 @@ def run_gui():
     open_btn.pack(side="left")
     file_lbl = tk.Label(top, text="No file selected", anchor="w", fg="#475569")
     file_lbl.pack(side="left", padx=10, fill="x", expand=True)
+
+    # ── Update button (checks GitHub on start-up; click to update) ──────────
+    upd = {"state": "unknown", "ver": ""}
+    update_btn = tk.Button(top, text="⟳ Check for updates")
+    update_btn.pack(side="right")
+
+    def _set_update_btn(state, ver=""):
+        upd["state"], upd["ver"] = state, ver
+        if state == "available":
+            update_btn.config(text="⬇ Update available" + (f" (v{ver})" if ver else "")
+                              + " - click to update", bg="#fed7aa", fg="#9a3412")
+        else:
+            update_btn.config(text="⟳ Check for updates", bg="SystemButtonFace", fg="black")
+
+    def _bg_check(manual):
+        state, text = check_for_update()
+
+        def done():
+            if state == "available":
+                _set_update_btn("available", text)
+                if manual:
+                    _do_update()
+            else:
+                _set_update_btn("current" if state == "current" else "unknown")
+                if manual:
+                    if state == "current":
+                        messagebox.showinfo("Updates", "You already have the latest version.")
+                    else:
+                        messagebox.showerror("Updates", text)
+        try:
+            root.after(0, done)
+        except Exception:
+            pass
+
+    def _do_update():
+        if not messagebox.askyesno(
+                "Update", "A new version is available"
+                + (f" (v{upd['ver']})" if upd["ver"] else "") + ".\n\n"
+                "Update now? The window will restart.\n(Finish any running job first.)"):
+            return
+        update_btn.config(state="disabled", text="Updating…")
+
+        def work():
+            ok, text = apply_update()
+
+            def done():
+                update_btn.config(state="normal")
+                if ok:
+                    messagebox.showinfo("Updated", "Update complete. Restarting…")
+                    subprocess.Popen([sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
+                                     cwd=APP_DIR)
+                    root.destroy()
+                else:
+                    _set_update_btn("available", upd["ver"])
+                    messagebox.showerror("Update", text)
+            root.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_click():
+        if upd["state"] == "available":
+            _do_update()
+        else:
+            update_btn.config(text="Checking…")
+            threading.Thread(target=_bg_check, args=(True,), daemon=True).start()
+
+    update_btn.config(command=_on_update_click)
+    root.after(1500, lambda: threading.Thread(target=_bg_check, args=(False,),
+                                              daemon=True).start())
 
     # ── Output folder (empty = next to the video; remembered between runs) ──
     outrow = tk.Frame(root, padx=10)
