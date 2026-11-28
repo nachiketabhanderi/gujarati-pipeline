@@ -1897,38 +1897,118 @@ def _git(*args, timeout=40):
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
+GITHUB_REPO = "nachiketabhanderi/gujarati-pipeline"
+# Files that belong to the user and must survive an update.
+_KEEP = {".env", "gujarati_pipeline_settings.json"}
+
+
+def _is_git_clone():
+    ok, _ = _git("rev-parse", "--is-inside-work-tree")
+    return ok
+
+
+def _gh_request(url, accept="application/vnd.github+json", timeout=60):
+    """GET from GitHub. Uses GITHUB_TOKEN from .env when the repo is private."""
+    headers = {"Accept": accept, "User-Agent": "gujarati-pipeline-updater"}
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, headers=headers)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _local_version():
+    try:
+        with open(os.path.join(APP_DIR, "VERSION"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _ver_tuple(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", v.strip().lstrip("v")))
+
+
 def check_for_update():
     """Returns (state, text). state: 'current' | 'available' | 'error'.
-    For 'available', text is the new version number (or '')."""
-    ok, out = _git("rev-parse", "--is-inside-work-tree")
-    if not ok:
-        return "error", ("This copy was not installed with Git, so it can't self-update.\n"
-                         "Ask the pipeline owner for the GitHub link.\n\n" + out)
-    ok, out = _git("fetch", "--quiet")
-    if not ok:
-        return "error", "Could not reach GitHub:\n" + out
-    ok, out = _git("rev-list", "--count", "HEAD..@{u}")
-    if not ok:
-        return "error", "No update source is set for this copy:\n" + out
-    if out.strip() == "0":
-        return "current", ""
-    ok, ver = _git("show", "@{u}:VERSION")
-    return "available", ver.strip() if ok else ""
+    For 'available', text is the new version number (or '').
+    Works with a Git clone, and also with a plain downloaded ZIP (no Git needed)."""
+    if _is_git_clone():
+        ok, out = _git("fetch", "--quiet")
+        if not ok:
+            return "error", "Could not reach GitHub:\n" + out
+        ok, out = _git("rev-list", "--count", "HEAD..@{u}")
+        if not ok:
+            return "error", "No update source is set for this copy:\n" + out
+        if out.strip() == "0":
+            return "current", ""
+        ok, ver = _git("show", "@{u}:VERSION")
+        return "available", ver.strip() if ok else ""
+    # ZIP install: compare the VERSION file on GitHub with ours.
+    try:
+        with _gh_request(f"https://api.github.com/repos/{GITHUB_REPO}/contents/VERSION",
+                         accept="application/vnd.github.raw") as r:
+            remote = r.read().decode("utf-8").strip()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            return "error", ("GitHub refused access (error %d). Ask the pipeline owner for a "
+                             "GITHUB_TOKEN line to put in your .env file." % e.code)
+        return "error", "GitHub error %d" % e.code
+    except Exception as e:
+        return "error", "Could not reach GitHub:\n%s" % e
+    if _ver_tuple(remote) > _ver_tuple(_local_version() or "0"):
+        return "available", remote
+    return "current", ""
+
+
+def _zip_update():
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="gujpipe_upd_")
+    try:
+        zpath = os.path.join(tmp, "new.zip")
+        with _gh_request(f"https://api.github.com/repos/{GITHUB_REPO}/zipball/main",
+                         timeout=180) as r, open(zpath, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(tmp)
+        roots = [d for d in os.listdir(tmp) if os.path.isdir(os.path.join(tmp, d))]
+        if len(roots) != 1:
+            return False, "Unexpected download layout."
+        src = os.path.join(tmp, roots[0])
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            rel = os.path.relpath(dirpath, src)
+            for name in filenames:
+                if name.lower() in _KEEP and rel == ".":
+                    continue
+                dest_dir = APP_DIR if rel == "." else os.path.join(APP_DIR, rel)
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.copy2(os.path.join(dirpath, name), os.path.join(dest_dir, name))
+        return True, "Updated from the downloaded ZIP."
+    except Exception as e:
+        return False, "Update failed:\n%s" % e
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def apply_update():
-    """Pull the latest version and refresh the Python packages. Returns (ok, text)."""
-    ok, out = _git("pull", "--ff-only", timeout=120)
-    if not ok:
-        return False, ("Update failed. If you edited files in this folder, "
-                       "ask the pipeline owner.\n\n" + out)
+    """Get the latest version and refresh the Python packages. Returns (ok, text)."""
+    if _is_git_clone():
+        ok, out = _git("pull", "--ff-only", timeout=120)
+        if not ok:
+            return False, ("Update failed. If you edited files in this folder, "
+                           "ask the pipeline owner.\n\n" + out)
+    else:
+        ok, out = _zip_update()
+        if not ok:
+            return False, out
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
                         os.path.join(APP_DIR, "requirements.txt")],
                        capture_output=True, text=True, timeout=600, creationflags=flags)
     except Exception:
-        pass  # code is updated; packages can be refreshed with Update.bat
+        pass  # code is updated; packages can be refreshed with Install.bat
     return True, out
 
 
