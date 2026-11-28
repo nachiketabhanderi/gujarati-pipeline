@@ -1,0 +1,13 @@
+# Secrets and per-user settings - never commit
+.env
+gujarati_pipeline_settings.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Large / local-only files
+DHVANI-*.exe
+*.mp3
+*.zip
+English_input_comparison/
