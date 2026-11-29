@@ -50,6 +50,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
@@ -183,6 +184,105 @@ def gateway_key(choice=None):
     if not key:
         raise FileNotFoundError(f"{key_env} is not set in .env")
     return key
+
+
+def _is_internal_url(url):
+    """True for office addresses (10.x, 172.16-31.x, 192.168.x, localhost)."""
+    import ipaddress
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return host == "localhost"
+
+
+# Office PCs often have a Windows proxy set (Internet Options). Python then
+# sends 172.18.1.17 to that proxy too, which can't reach it. Internal
+# addresses always go direct.
+_DIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_SSL_CTX))
+
+
+def gateway_open(req, timeout):
+    if _is_internal_url(req.full_url):
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
+
+
+def test_gateways(log=print):
+    """Check each gateway from this PC and say plainly what is wrong.
+    Never shows key values. Returns {choice: True/False}."""
+    import socket
+    results = {}
+    proxies = urllib.request.getproxies()
+    log(f"This PC: {socket.gethostname()}  ·  Windows/system proxy: "
+        + (", ".join(f"{k}={v}" for k, v in proxies.items()) if proxies else "none"))
+    try:
+        ips = sorted({i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)})
+        log("This PC's IP address(es): " + ", ".join(ips))
+    except OSError:
+        pass
+    for choice in GATEWAYS:
+        url_env, key_env, _ = GATEWAYS[choice]
+        url = gateway_url(choice)
+        log(f"\n— {GATEWAY_LABELS[choice]} —")
+        log(f"  address: {url}" + ("" if os.environ.get(url_env) else "  (default; not set in .env)"))
+        try:
+            key = gateway_key(choice)
+            log(f"  key: {key_env} is set ({len(key)} characters)")
+        except FileNotFoundError:
+            log(f"  ✗ {key_env} is not set in .env — add it (the .env next to this program)")
+            results[choice] = False
+            continue
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+        t0 = time.time()
+        try:
+            socket.create_connection((host, port), timeout=6).close()
+            log(f"  network: port {port} on {host} is reachable ({time.time() - t0:.1f}s)")
+        except socket.timeout:
+            log(f"  ✗ network: no answer from {host}:{port} in 6 s. This PC can't reach it — "
+                "its network (LAN port / VLAN / Wi-Fi) is not allowed to the gateway server, "
+                "or a firewall blocks it. Ask IT to open "
+                f"{host} port {port} for this PC's IP address (above).")
+            results[choice] = False
+            continue
+        except OSError as e:
+            log(f"  ✗ network: can't connect to {host}:{port} — {e}. "
+                + ("The address may be mistyped in .env, or IT blocks it for this PC."
+                   if choice == "office" else "Check the internet connection."))
+            results[choice] = False
+            continue
+        if proxies and _is_internal_url(url):
+            log("  (the Windows proxy is skipped for this internal address)")
+        ok_url = url.rstrip("/")
+        ok_url = (ok_url if ok_url.endswith("/v1") else ok_url + "/v1") + "/chat/completions"
+        body = json.dumps({"model": DEFAULT_MODEL["OPENROUTER"], "reasoning_effort": "low",
+                           "messages": [{"role": "user", "content": "Say OK"}]}).encode()
+        req = urllib.request.Request(ok_url, data=body, method="POST", headers={
+            "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+            "User-Agent": "Gujarati-Script-Pipeline/1.0"})
+        t0 = time.time()
+        try:
+            with gateway_open(req, timeout=60) as r:
+                r.read()
+            log(f"  ✓ WORKS — Gemini answered in {time.time() - t0:.1f}s")
+            results[choice] = True
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", errors="replace")
+            t = re.search(r"<title>(.*?)</title>", txt, re.S | re.I)
+            txt = t.group(1).strip() if t else txt[:200]
+            upstream = "GeminiException" in txt or "API key not valid" in txt
+            why = {401: ("the gateway's own Google key failed (gateway team's problem, not yours)"
+                         if upstream else "the key is wrong or not allowed on this gateway — re-copy "
+                         f"{key_env} exactly (no spaces or quotes)"),
+                   403: "the gateway refuses this PC or key"}.get(e.code, "the gateway server has a problem")
+            log(f"  ✗ HTTP {e.code}: {why}.  ({txt})")
+            results[choice] = False
+        except Exception as e:
+            log(f"  ✗ failed after reaching the server: {e}")
+            results[choice] = False
+    return results
 DEFAULT_MODEL = {
     "OPENROUTER": os.environ.get("GEMINI_MODEL", "vertex_ai/gemini-3.1-pro-preview"),
     "JSON": "gemini-3.1-pro-preview",
@@ -718,7 +818,7 @@ class _GatewayClient:
                          # Default urllib UA is blocked by Cloudflare (1010).
                          "User-Agent": "Gujarati-Script-Pipeline/1.0"})
             try:
-                resp = urllib.request.urlopen(req, timeout=GATEWAY_READ_TIMEOUT, context=_SSL_CTX)
+                resp = gateway_open(req, timeout=GATEWAY_READ_TIMEOUT)
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")
                 if "<html" in body[:400].lower():
@@ -2251,6 +2351,8 @@ def run_gui():
     for key in GATEWAYS:
         tk.Radiobutton(gwrow, text=GATEWAY_LABELS[key], value=key, variable=gw_var,
                        command=lambda: _save_settings(gateway=gw_var.get())).pack(side="left", padx=6)
+    gwtest_btn = tk.Button(gwrow, text="Test gateways")
+    gwtest_btn.pack(side="left", padx=6)
     tk.Label(gwrow, fg="#64748b", font=("Segoe UI", 8),
              text="Office = no Cloudflare timeout, best for long videos (office network / VPN only)"
              ).pack(side="left", padx=8)
@@ -2778,6 +2880,25 @@ def run_gui():
     run_btn.config(command=run)
     sheet_btn.config(command=sheet_for_earlier)
     dub_btn.config(command=dubbing_text)
+
+    def gateway_check():
+        gwtest_btn.config(state="disabled")
+        log("\n=== Test gateways (send this text to whoever helps you; no keys are shown) ===")
+
+        def work():
+            try:
+                res = test_gateways(log)
+                summary = "  ·  ".join(f"{GATEWAY_LABELS[k].split(' ')[0]}: "
+                                       f"{'works' if v else 'NOT working'}" for k, v in res.items())
+                log("Result: " + summary)
+                root.after(0, lambda: messagebox.showinfo(
+                    "Test gateways", summary + "\n\nDetails (and the reason if one fails) are in the log."))
+            except Exception as e:
+                log(f"Test failed: {e}")
+            finally:
+                root.after(0, lambda: gwtest_btn.config(state="normal"))
+        threading.Thread(target=work, daemon=True).start()
+    gwtest_btn.config(command=gateway_check)
     play_btn.config(command=lambda: toggle_play())
     home_btn.config(command=go_home)
     zoom_in_btn.config(command=lambda: zoom(0.5))
@@ -2805,7 +2926,9 @@ def main():
         run_gui()
         return
     ap = argparse.ArgumentParser(description="English audio/video → final Gujarati dubbing script")
-    ap.add_argument("inputs", nargs="+", help="audio or video file(s)")
+    ap.add_argument("inputs", nargs="*", help="audio or video file(s)")
+    ap.add_argument("--test-gateway", action="store_true",
+                    help="check the Public and Office gateways from this PC and say what is wrong")
     ap.add_argument("--threshold", type=float, default=TR_THR_DB, help="dBFS (default -42)")
     ap.add_argument("--hysteresis", type=float, default=TR_HYS_DB, help="dB (default 10)")
     ap.add_argument("--min-silence", type=int, default=TR_MIN_MS, help="ms (default 500)")
@@ -2833,6 +2956,11 @@ def main():
     ap.add_argument("--all-speakers", action="store_true",
                     help="with --dub-text: keep the audience lines too")
     a = ap.parse_args()
+    if a.test_gateway:
+        res = test_gateways()
+        sys.exit(0 if all(res.values()) else 1)
+    if not a.inputs:
+        ap.error("give at least one input file")
     if a.dub_text:
         for f in a.inputs:
             out, text, skipped = dubbing_text_from_doc(f, sadhguru_only=not a.all_speakers)

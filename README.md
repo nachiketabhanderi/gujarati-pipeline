@@ -67,6 +67,8 @@ For a script made earlier, click **Make proofreading doc for an earlier run…**
 **Gateway** (row under the options, remembered between runs):
 - **Public (offeringschat.isha.in)**: works from anywhere, but has the Cloudflare ~100 s limit above.
 - **Office (172.18.1.17:14005)**: the same Gemini models, without Cloudflare, so there are no 524 timeouts. This is the best choice for long videos, but it works only on the office network or VPN. It needs `GEMINI_OFFICE_API_KEY` in `.env` (`GEMINI_OFFICE_BASE_URL` is optional; the default is the address above).
+- **Test gateways** button (same row): checks both gateways from this PC and writes the reason for any failure in the log, such as a missing key in `.env`, the PC's network not being allowed to reach 172.18.1.17 (ask IT, giving them the IP address shown), or a wrong key. No key values are shown. The command-line version is `--test-gateway`.
+- A Windows proxy (Internet Options) is skipped for the office address, so it connects directly.
 
 **Long videos (over 10 minutes)** are worked on in parts of about 8 minutes, like the Telugu tool's *Long Video* button: each cut is placed in a pause, each part goes through all the steps on its own, and the parts are joined into one `<name>_Proofed.txt`. Each part's own files are kept in a `<name>_Parts` folder.
 
