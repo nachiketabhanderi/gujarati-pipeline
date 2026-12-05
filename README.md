@@ -59,18 +59,18 @@ With **Make proofreading doc** ticked (next to Run Pipeline, on by default), eve
 
 For a script made earlier, click **Make proofreading doc for an earlier run…** and pick its `<name>_Proofed.txt` (its `<name>_transcript.json` must be next to it). It costs one short Gemini call per 30 paragraphs, no ElevenLabs credits.
 
-**Gemini thinking** (next to Proofing step): the company gateway sits behind Cloudflare, which cuts a request off when Gemini thinks for over ~100 s before writing (error 524).
+**Gemini thinking** (next to Proofing step): the public gateway used to cut a request off when Gemini thought for over ~100 s before writing (Cloudflare error 524). IT raised that limit in December 2026: a test with 400 s of thinking finished fine. The settings below stay as a safety net in case a timeout comes back.
 - `auto` (default): full thinking; if a step times out it is redone with low thinking, and the rest of the run stays on low.
 - `low`: always low thinking — fastest, recommended for long videos.
 - `full`: always full thinking.
 
 **Gateway** (row under the options, remembered between runs):
-- **Public (offeringschat.isha.in)**: works from anywhere, but has the Cloudflare ~100 s limit above.
-- **Office (172.18.1.17:14005)**: the same Gemini models, without Cloudflare, so there are no 524 timeouts. This is the best choice for long videos, but it works only on the office network or VPN. It needs `GEMINI_OFFICE_API_KEY` in `.env` (`GEMINI_OFFICE_BASE_URL` is optional; the default is the address above).
+- **Public (offeringschat.isha.in)**: works from anywhere. This is the normal choice.
+- **Office (172.18.1.17:14005)**: the same Gemini models, without Cloudflare, and usually faster. It works only on the office network or VPN, and its key has its own budget. It needs `GEMINI_OFFICE_API_KEY` in `.env` (`GEMINI_OFFICE_BASE_URL` is optional; the default is the address above).
 - **Test gateways** button (same row): checks both gateways from this PC and writes the reason for any failure in the log, such as a missing key in `.env`, the PC's network not being allowed to reach 172.18.1.17 (ask IT, giving them the IP address shown), or a wrong key. No key values are shown. The command-line version is `--test-gateway`.
 - A Windows proxy (Internet Options) is skipped for the office address, so it connects directly.
 
-**Long videos (over 10 minutes)** are worked on in parts of about 8 minutes, like the Telugu tool's *Long Video* button: each cut is placed in a pause, each part goes through all the steps on its own, and the parts are joined into one `<name>_Proofed.txt`. Each part's own files are kept in a `<name>_Parts` folder.
+**Videos up to 15 minutes** are translated in one piece. **Longer videos** are worked on in equal parts of at most about 12 minutes (20 min → 2 × 10, 40 min → 4 × 10), like the Telugu tool's *Long Video* button: each cut is placed in a pause, each part goes through all the steps on its own, and the parts are joined into one `<name>_Proofed.txt`. Each part's own files are kept in a `<name>_Parts` folder.
 
 **If a run stops half way** (network, 524…), just run the same file again with **Reuse finished parts** ticked (default):
 - the ElevenLabs transcription is reused from `<name>_transcript.json` — no ElevenLabs credits;

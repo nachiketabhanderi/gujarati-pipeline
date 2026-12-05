@@ -39,6 +39,7 @@ pip:  librosa numpy matplotlib google-genai   (google-genai not needed for OPENR
 
 import argparse
 import json
+import math
 import mimetypes
 import os
 import re
@@ -124,14 +125,16 @@ TR_MIN_MS = 500
 # the threshold is probably below the background noise and the pauses are lost.
 MAX_AVG_REGION_SEC = 12.0
 
-# Long videos — same rule as the Telugu tool's "Long Video" button: a file
-# longer than PART_MAX_SEC is worked on in parts of ~PART_TARGET_SEC, each cut
-# placed in the longest pause found within +/- PART_WINDOW_SEC of the target.
-# Each part goes through Step 1-3 + proofing on its own (short Gemini calls,
-# so no Cloudflare 524), and the parts are joined into one final script.
-PART_TARGET_SEC = 8 * 60.0
-PART_WINDOW_SEC = 1 * 60.0
-PART_MAX_SEC = 10 * 60.0
+# Long videos (like the Telugu tool's "Long Video" button): up to PART_MAX_SEC
+# is one piece. A longer file is worked on in equal parts of at most
+# ~PART_TARGET_SEC, each cut placed in the longest pause found within
+# +/- PART_WINDOW_SEC of the target. Each part goes through Step 1-3 + proofing
+# on its own (keeps every answer well inside Gemini's output limit), and the
+# parts are joined into one final script. Was 10 / 8 min while the public
+# gateway still cut requests off after ~100 s (fixed by IT, Dec 2026).
+PART_TARGET_SEC = 12 * 60.0
+PART_WINDOW_SEC = 1.5 * 60.0
+PART_MAX_SEC = 15 * 60.0
 MAX_REGION_SEC = 20.0          # warn if any single region is longer than this
 SUGGEST_MAX_REGION_SEC = 8.0   # 'Suggest' picks the lowest threshold below this
 
@@ -167,7 +170,7 @@ GATEWAYS = {
     "office": ("GEMINI_OFFICE_BASE_URL", "GEMINI_OFFICE_API_KEY", "http://172.18.1.17:14005/v1"),
 }
 GATEWAY_LABELS = {"public": "Public (offeringschat.isha.in)",
-                  "office": "Office (172.18.1.17:14005 — no 524)"}
+                  "office": "Office (172.18.1.17:14005)"}
 GATEWAY_CHOICE = "public"
 
 
@@ -609,15 +612,22 @@ def plan_parts(subs, total_dur):
             if subs[k + 1][0] > subs[k][1]]
     cuts, cur = [], 0.0
     while total_dur - cur > PART_MAX_SEC:
-        target = cur + PART_TARGET_SEC
+        # equal parts: 20 min -> 10 + 10, 28 min -> 3 x ~9.3 (no short tail)
+        left = total_dur - cur
+        n = max(2, math.ceil(left / PART_TARGET_SEC - 0.05))
+        target = cur + left / n
         ws, we = target - PART_WINDOW_SEC, target + PART_WINDOW_SEC
-        best, best_len = None, 0.0
+        best, best_key = None, None
         for gs, ge, k in gaps:
             if gs <= cur:
                 continue
             ov = min(ge, we) - max(gs, ws)
-            if ov > best_len:
-                best, best_len = (gs, ge, k), ov
+            if ov <= 0:
+                continue
+            # longest pause wins; between equal pauses, the one nearest the target
+            key = (round(ov, 1), -abs((gs + ge) / 2 - target))
+            if best_key is None or key > best_key:
+                best, best_key = (gs, ge, k), key
         if best is None:   # no pause in the window: the gap nearest the target
             later = [g for g in gaps if g[0] > cur + 60]
             if not later:
@@ -2354,7 +2364,7 @@ def run_gui():
     gwtest_btn = tk.Button(gwrow, text="Test gateways")
     gwtest_btn.pack(side="left", padx=6)
     tk.Label(gwrow, fg="#64748b", font=("Segoe UI", 8),
-             text="Office = no Cloudflare timeout, best for long videos (office network / VPN only)"
+             text="Office = usually faster, office network / VPN only (own budget)"
              ).pack(side="left", padx=8)
 
     runrow = tk.Frame(root, padx=10)
@@ -2944,7 +2954,7 @@ def main():
                     help="Gemini thinking on the gateway: auto (default), low, full")
     ap.add_argument("--gateway", choices=list(GATEWAYS), default=GATEWAY_CHOICE,
                     help="public = offeringschat.isha.in (default); office = 172.18.1.17:14005 "
-                         "(no Cloudflare 524, office network / VPN only)")
+                         "(office network / VPN only)")
     ap.add_argument("--no-doc", "--no-sheet", dest="no_sheet", action="store_true",
                     help="don't make the <name>_Proofreading.docx document")
     ap.add_argument("--doc-only", "--sheet-only", dest="sheet_only", action="store_true",
