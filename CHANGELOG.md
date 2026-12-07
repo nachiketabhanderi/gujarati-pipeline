@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0
+- Model dropdown (next to Gateway) with every chat model our key can use, each with a rough cost vs Gemini 3.1 Pro and test notes; ↻ fetches the live list; the choice is remembered.
+- Claude models get a large output limit (the gateway default of 4096 tokens would cut the script off).
+- Scripts that put the speaker name on the same line ("સહભાગી: બરાબર") are now read correctly for the proofreading doc and the ElevenLabs text.
+
 ## 1.4.0
 - Videos up to 15 minutes are now translated in one piece (was 10). Longer videos are split into equal parts of at most ~12 minutes (was ~8), so there are fewer cuts. Possible because IT removed the public gateway's ~100 s timeout.
 - Between equally long pauses, a cut now goes at the one nearest the target, so parts come out even.

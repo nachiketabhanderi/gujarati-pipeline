@@ -67,6 +67,17 @@ For a script made earlier, click **Make proofreading doc for an earlier run…**
 **Gateway** (row under the options, remembered between runs):
 - **Public (offeringschat.isha.in)**: works from anywhere. This is the normal choice.
 - **Office (172.18.1.17:14005)**: the same Gemini models, without Cloudflare, and usually faster. It works only on the office network or VPN, and its key has its own budget. It needs `GEMINI_OFFICE_API_KEY` in `.env` (`GEMINI_OFFICE_BASE_URL` is optional; the default is the address above).
+- **Model** dropdown (same row, remembered between runs). Each line shows a rough cost compared with Gemini 3.1 Pro. Results on a full test run of a 3.6-min talk:
+
+  | Model | Cost vs 3.1 Pro | Result |
+  |---|---|---|
+  | `vertex_ai/gemini-3.1-pro-preview` (default) | 100% | best quality |
+  | `vertex_ai/gemini-3.7-flash` | ~25% | close to Pro: right speakers and length; uses more pause marks. **Best cheap choice.** |
+  | `vertex_ai/gemini-3.8-flash` | ~30% | wording closest to Pro, but it put one audience reply ("બરાબર; હા.") inside Sadhguru's line, so check speakers; slower (220 s against 95 s) |
+  | `vertex_ai/claude-sonnet-4-6` | ~60% | good Gujarati, but writes **no speaker names**, so audience lines must be removed by hand before dubbing |
+  | `vertex_ai/gemini-3.1-flash-lite` | ~6% | puts audience lines under Sadhguru and adds too many pauses: only for rough drafts |
+
+  The other models in the list answered a short Gujarati test but haven't had a full run. Click **↻** to add every chat model your key can use on the chosen gateway (new ones are marked "not tested"). You can also type any model name into the box.
 - **Test gateways** button (same row): checks both gateways from this PC and writes the reason for any failure in the log, such as a missing key in `.env`, the PC's network not being allowed to reach 172.18.1.17 (ask IT, giving them the IP address shown), or a wrong key. No key values are shown. The command-line version is `--test-gateway`.
 - A Windows proxy (Internet Options) is skipped for the office address, so it connects directly.
 

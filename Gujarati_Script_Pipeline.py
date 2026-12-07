@@ -292,6 +292,56 @@ DEFAULT_MODEL = {
     "API": "gemini-3.1-pro-preview",
 }
 
+# Models for the "Model" dropdown: every chat model that answered a Gujarati
+# test through the public gateway with our key (Dec 2026). Full pipeline runs
+# on a 3.6-min talk: 3.7 Flash close to 3.1 Pro; Claude Sonnet 4.6 wrote no
+# speaker names; 3.1 Flash-Lite put audience lines under Sadhguru. "cost" is a rough
+# estimate per run compared with Gemini 3.1 Pro, from the prices the gateway
+# reports (output price matters most, and thinking counts as output).
+GATEWAY_MODEL_CHOICES = [
+    ("vertex_ai/gemini-3.1-pro-preview", "best quality (default) · cost 100%"),
+    ("vertex_ai/gemini-2.5-pro", "older Pro · cost ~80%"),
+    ("vertex_ai/gemini-3.5-flash", "Flash, thinks · cost ~75%"),
+    ("vertex_ai/gemini-3.8-flash", "wording closest to Pro, check speakers · cost ~30%"),
+    ("vertex_ai/gemini-3.7-flash", "best cheap choice, full run tested OK · cost ~25%"),
+    ("vertex_ai/gemini-3.6-flash", "Flash, thinks · cost ~30%"),
+    ("vertex_ai/gemini-3-flash-preview", "Flash, thinks · cost ~25%"),
+    ("vertex_ai/gemini-2.5-flash", "Flash, thinks · cost ~20%"),
+    ("vertex_ai/gemini-3.5-flash-lite", "cheap, no thinking · cost ~9%"),
+    ("vertex_ai/gemini-3.1-flash-lite", "mixes up speakers, too many pauses · cost ~6%"),
+    ("vertex_ai/gemini-2.5-flash-lite", "cheapest · cost ~2%"),
+    ("vertex_ai/claude-sonnet-4-6", "Claude: no speaker names in script · cost ~60%"),
+    ("vertex_ai/claude-sonnet-4-5", "Claude Sonnet 4.5 · cost ~60%"),
+    ("vertex_ai/claude-opus-4-6", "Claude Opus 4.6 · cost ~100%"),
+    ("vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas", "DeepSeek · cost ~5%"),
+]
+_MODEL_NOTES = dict(GATEWAY_MODEL_CHOICES)
+# Not chat models (images, speech, embeddings…): left out of the dropdown.
+_NON_CHAT_MODEL = re.compile(r"image|tts|live-|robotics|embedding|computer-use|deep-research|"
+                             r"medlm|unicorn|nano-banana|cyber|customtools|@|experimental|omni")
+
+
+def model_choice_label(model_id):
+    note = _MODEL_NOTES.get(model_id)
+    return f"{model_id}   — {note}" if note else model_id
+
+
+def model_id_from_choice(text):
+    """The model id from a dropdown line ("id   — note"), or None if empty."""
+    text = (text or "").strip()
+    return text.split()[0] if text else None
+
+
+def list_gateway_models(choice=None):
+    """Chat model ids the gateway offers for this key (live list)."""
+    base = gateway_url(choice).rstrip("/")
+    base = base if base.endswith("/v1") else base + "/v1"
+    req = urllib.request.Request(base + "/models", headers={
+        "Authorization": "Bearer " + gateway_key(choice), "User-Agent": "Gujarati-Script-Pipeline/1.0"})
+    with gateway_open(req, 30) as r:
+        ids = {m["id"] for m in json.loads(r.read()).get("data", [])}
+    return sorted(i for i in ids if not _NON_CHAT_MODEL.search(i))
+
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".wmv", ".mpg", ".mpeg"}
 
 
@@ -563,6 +613,8 @@ def subtitles_to_srt(subs):
 
 _SPEAKER_HEAD = re.compile(r"^\s*([^\s:：]{1,30}(?:\s+[^\s:：]{1,30}){0,2})\s*[:：]\s*(?:\n|$)")
 _SPEAKER_LINES = re.compile(r"(?m)^\s*([^\s:：]{1,30}(?:\s+[^\s:：]{1,30}){0,2})\s*[:：]\s*$")
+# "Name: text" on one line; the name is one or two words without pause marks.
+_SPEAKER_INLINE = re.compile(r"^\s*([^\s:：.,;!?…\-]{1,30}(?:\s+[^\s:：.,;!?…\-]{1,30})?)\s*[:：]\s+(\S.*)$")
 
 
 def join_parts(texts):
@@ -819,6 +871,10 @@ class _GatewayClient:
                     "messages": [{"role": "user", "content": contents}]}
             if effort:
                 body["reasoning_effort"] = effort
+            if "claude" in model.lower():
+                # The gateway gives Claude only 4096 output tokens unless asked:
+                # far too few for a Gujarati script.
+                body["max_tokens"] = 64000
             payload = json.dumps(body).encode("utf-8")
             req = urllib.request.Request(
                 self._url, data=payload, method="POST",
@@ -1581,7 +1637,16 @@ def script_rows(script):
         if m:
             flush()
             speaker = m.group(1).strip()
-        elif not line.strip():
+            continue
+        # Some models (Flash, Claude) write the name on the same line:
+        # "સહભાગી: બરાબર." -> speaker + text. The last name wins.
+        inline = _SPEAKER_INLINE.match(line)
+        if inline:
+            flush()
+            while inline:
+                speaker, line = inline.group(1).strip(), inline.group(2)
+                inline = _SPEAKER_INLINE.match(line)
+        if not line.strip():
             flush()
         else:
             buf.append(line.rstrip())
@@ -2156,7 +2221,8 @@ def run_gui():
           "drag": None, "hover_edge": False, "undo": [], "redo": []}
 
     mode_var = tk.StringVar(value=detect_gemini_mode())
-    model_var = tk.StringVar(value=DEFAULT_MODEL[mode_var.get()])
+    _saved_model = _load_settings().get("model") if mode_var.get() == "OPENROUTER" else None
+    model_var = tk.StringVar(value=model_choice_label(_saved_model or DEFAULT_MODEL[mode_var.get()]))
     keep_var = tk.BooleanVar(value=False)
     proof_var = tk.BooleanVar(value=True)
     think_var = tk.StringVar(value=THINKING_MODE)
@@ -2344,9 +2410,8 @@ def run_gui():
     mode_box = ttk.Combobox(opts, textvariable=mode_var, state="readonly", width=12,
                             values=["OPENROUTER", "JSON", "API"])
     mode_box.pack(side="left", padx=4)
-    mode_box.bind("<<ComboboxSelected>>", lambda e: model_var.set(DEFAULT_MODEL[mode_var.get()]))
-    tk.Label(opts, text="Model:").pack(side="left", padx=(10, 0))
-    tk.Entry(opts, textvariable=model_var, width=34).pack(side="left", padx=4)
+    mode_box.bind("<<ComboboxSelected>>",
+                  lambda e: model_var.set(model_choice_label(DEFAULT_MODEL[mode_var.get()])))
     tk.Checkbutton(opts, text="Proofing step", variable=proof_var).pack(side="left", padx=8)
     tk.Label(opts, text="Gemini thinking:").pack(side="left", padx=(8, 0))
     ttk.Combobox(opts, textvariable=think_var, state="readonly", width=6,
@@ -2363,9 +2428,15 @@ def run_gui():
                        command=lambda: _save_settings(gateway=gw_var.get())).pack(side="left", padx=6)
     gwtest_btn = tk.Button(gwrow, text="Test gateways")
     gwtest_btn.pack(side="left", padx=6)
-    tk.Label(gwrow, fg="#64748b", font=("Segoe UI", 8),
-             text="Office = usually faster, office network / VPN only (own budget)"
-             ).pack(side="left", padx=8)
+    tk.Label(gwrow, text="Model:").pack(side="left", padx=(18, 0))
+    # Editable: pick from the list, or type any model id the gateway knows.
+    model_box = ttk.Combobox(gwrow, textvariable=model_var, width=62,
+                             values=[model_choice_label(m) for m, _ in GATEWAY_MODEL_CHOICES])
+    model_box.pack(side="left", padx=(4, 0))
+    model_box.bind("<<ComboboxSelected>>",
+                   lambda e: _save_settings(model=model_id_from_choice(model_var.get())))
+    models_btn = tk.Button(gwrow, text="↻", width=2)
+    models_btn.pack(side="left", padx=(2, 4))
 
     runrow = tk.Frame(root, padx=10)
     runrow.pack(fill="x", pady=6)
@@ -2810,7 +2881,8 @@ def run_gui():
                 return
         _save_settings(out_dir=out_var.get().strip())
         set_busy(True)
-        args = dict(mode=mode_var.get(), model=model_var.get().strip() or None,
+        _save_settings(model=model_id_from_choice(model_var.get()))
+        args = dict(mode=mode_var.get(), model=model_id_from_choice(model_var.get()),
                     thinking=think_var.get(), reuse=reuse_var.get(),
                     gateway=gw_var.get(), make_sheet=sheet_var.get(),
                     out_dir=out_var.get().strip() or None,
@@ -2843,7 +2915,7 @@ def run_gui():
             messagebox.showerror("Setup", "Fix these first:\n\n• " + "\n• ".join(problems))
             return
         set_busy(True)
-        mode, model, gw = mode_var.get(), model_var.get().strip() or None, gw_var.get()
+        mode, model, gw = mode_var.get(), model_id_from_choice(model_var.get()), gw_var.get()
 
         def worker():
             log(f"\n=== Proofreading doc for {os.path.basename(path)} ===")
@@ -2909,6 +2981,29 @@ def run_gui():
                 root.after(0, lambda: gwtest_btn.config(state="normal"))
         threading.Thread(target=work, daemon=True).start()
     gwtest_btn.config(command=gateway_check)
+
+    def refresh_models():
+        """Add every chat model the chosen gateway offers to the dropdown."""
+        models_btn.config(state="disabled")
+        gw = gw_var.get()
+
+        def work():
+            try:
+                live = list_gateway_models(gw)
+                known = [m for m, _ in GATEWAY_MODEL_CHOICES]
+                extra = [m for m in live if m not in known and "vertex_ai/" + m not in known]
+                gone = [m for m in known if m not in live]
+                vals = [model_choice_label(m) for m in known] + [f"{m}   — not tested" for m in extra]
+                root.after(0, lambda: model_box.config(values=vals))
+                log(f"Models on {GATEWAY_LABELS[gw]}: {len(live)} chat models for your key "
+                    f"({len(extra)} not tested, shown at the end of the list)."
+                    + (f" Not offered now: {', '.join(gone)}." if gone else ""))
+            except Exception as e:
+                log(f"Couldn't fetch the model list: {e}")
+            finally:
+                root.after(0, lambda: models_btn.config(state="normal"))
+        threading.Thread(target=work, daemon=True).start()
+    models_btn.config(command=refresh_models)
     play_btn.config(command=lambda: toggle_play())
     home_btn.config(command=go_home)
     zoom_in_btn.config(command=lambda: zoom(0.5))
