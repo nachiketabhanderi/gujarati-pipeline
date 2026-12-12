@@ -110,6 +110,23 @@ PROMPT_STEP2 = "Step2_Review_Prompt_Gujarati"
 PROMPT_STEP3 = "Step3_Punctuation_Prompt_Gujarati"
 PROMPT_PROOF = "Detection_and_Suggestions_Prompt_Gujarati"
 
+# Prompt sets (chosen in the window or with --prompts). A name may include a
+# sub-folder of this program's folder. step3 None = no punctuation layer.
+PROMPT_SETS = {
+    "v1": {"label": "V1 · 4 layers", "tag": "",
+           "step1": PROMPT_STEP1, "step2": PROMPT_STEP2, "step3": PROMPT_STEP3, "proof": PROMPT_PROOF},
+    "v2": {"label": "V2 · 3 layers (no Step 3)", "tag": "_V2",
+           "step1": "Prompt V2/Step1_Translation_Prompt_Gujarati_v2",
+           "step2": "Prompt V2/Step2_Review_Prompt_Gujarati_v2",
+           "step3": None,
+           "proof": "Prompt V2/Detection_and_Suggestions_Prompt_Gujarati_v2"},
+}
+PROMPT_SET = "v2"          # V2 (3 layers) is the team's choice; V1 stays in ⚙ Advanced
+
+
+def prompt_name(step, pset=None):
+    return PROMPT_SETS[pset or PROMPT_SET][step]
+
 REVIEWED_SUFFIX = "_ReviewedScript.txt"
 PROOFED_SUFFIX = "_Proofed.txt"
 
@@ -139,6 +156,9 @@ MAX_REGION_SEC = 20.0          # warn if any single region is longer than this
 SUGGEST_MAX_REGION_SEC = 8.0   # 'Suggest' picks the lowest threshold below this
 
 STT_MODEL = "scribe_v2"
+# Words ElevenLabs should always spell this way (names and Isha terms). Add more here if needed.
+STT_KEYTERMS = ["Sadhguru", "Isha", "Isha Foundation", "Inner Engineering", "Isha Yoga", "Shambhavi",
+                "Adiyogi", "Mahashivratri", "Kriya", "Sadhana", "Shiva", "Linga Bhairavi", "Dhyanalinga"]
 
 VERTEX_LOCATION = "global"
 # Gateway: retry busy/timeout errors (524 = Cloudflare gave up waiting).
@@ -148,10 +168,13 @@ GATEWAY_524_TRIES = 2        # a 524 rarely clears on retry; the part is split i
 # Gemini thinking (gateway only). Measured on a 10-minute part: full thinking
 # hit Cloudflare's 524 (no word for >100 s); "low" started writing after 52 s
 # with the same pause marks and comparable Gujarati.
-#   auto - full thinking; a step that times out is redone with low thinking
-#   low  - always low (fastest; best for long videos)
-#   full - always full (may time out on long parts)
-THINKING_CHOICES = ["auto", "low", "full"]
+#   auto - the model's own default thinking; a step that times out is redone
+#          with low thinking
+#   low  - always low (fastest). On 3.7/3.8 Flash this turns thinking OFF.
+#   full - the model's own default thinking, never lowered
+#   high - asks the model to think more (Dec 2026 test: 3.1 Pro ~50% more
+#          thinking, ~1.5x the cost per step). For important talks.
+THINKING_CHOICES = ["auto", "low", "full", "high"]
 THINKING_MODE = "auto"
 RETRY_HTTP_CODES = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529, 530}
 # The gateway's server itself is down / unreachable (Cloudflare can't reach it)
@@ -160,17 +183,12 @@ GATEWAY_READ_TIMEOUT = 900   # seconds between bytes before giving up
 # URL + key + model of the AI gateway come from .env (GEMINI_BASE_URL etc.).
 OPENROUTER_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://offeringschat.isha.in/")
 
-# Two ways to reach the same gateway (chosen in the window or with --gateway):
-#   public - offeringschat.isha.in, works anywhere, but Cloudflare cuts a step
-#            off after ~100 s of silent thinking (524)
-#   office - the internal address, no Cloudflare (no 524); office network / VPN
-#            only. It needs its own key (GEMINI_OFFICE_API_KEY).
+# The AI gateway (offeringschat.isha.in). The office gateway (172.18.1.17)
+# was closed in December 2026 and removed.
 GATEWAYS = {
     "public": ("GEMINI_BASE_URL", "GEMINI_API_KEY", "https://offeringschat.isha.in/"),
-    "office": ("GEMINI_OFFICE_BASE_URL", "GEMINI_OFFICE_API_KEY", "http://172.18.1.17:14005/v1"),
 }
-GATEWAY_LABELS = {"public": "Public (offeringschat.isha.in)",
-                  "office": "Office (172.18.1.17:14005)"}
+GATEWAY_LABELS = {"public": "Public (offeringschat.isha.in)"}
 GATEWAY_CHOICE = "public"
 
 
@@ -189,26 +207,7 @@ def gateway_key(choice=None):
     return key
 
 
-def _is_internal_url(url):
-    """True for office addresses (10.x, 172.16-31.x, 192.168.x, localhost)."""
-    import ipaddress
-    host = urllib.parse.urlsplit(url).hostname or ""
-    try:
-        return ipaddress.ip_address(host).is_private
-    except ValueError:
-        return host == "localhost"
-
-
-# Office PCs often have a Windows proxy set (Internet Options). Python then
-# sends 172.18.1.17 to that proxy too, which can't reach it. Internal
-# addresses always go direct.
-_DIRECT_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_SSL_CTX))
-
-
 def gateway_open(req, timeout):
-    if _is_internal_url(req.full_url):
-        return _DIRECT_OPENER.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
 
 
@@ -251,13 +250,9 @@ def test_gateways(log=print):
             results[choice] = False
             continue
         except OSError as e:
-            log(f"  ✗ network: can't connect to {host}:{port} — {e}. "
-                + ("The address may be mistyped in .env, or IT blocks it for this PC."
-                   if choice == "office" else "Check the internet connection."))
+            log(f"  ✗ network: can't connect to {host}:{port} — {e}. Check the internet connection.")
             results[choice] = False
             continue
-        if proxies and _is_internal_url(url):
-            log("  (the Windows proxy is skipped for this internal address)")
         ok_url = url.rstrip("/")
         ok_url = (ok_url if ok_url.endswith("/v1") else ok_url + "/v1") + "/chat/completions"
         body = json.dumps({"model": DEFAULT_MODEL["OPENROUTER"], "reasoning_effort": "low",
@@ -523,7 +518,9 @@ def transcribe_audio(audio_path, api_key, *, timeout=900, max_retries=3):
         audio_data = f.read()
     mime = mimetypes.guess_type(audio_path)[0] or "audio/mpeg"
     body, boundary = _multipart_body(
-        fields=[("model_id", STT_MODEL)],
+        fields=[("model_id", STT_MODEL), ("language_code", "en"),   # the talks are in English
+                ("diarize", "true")]                                  # who speaks each word
+               + [("keyterms", k) for k in STT_KEYTERMS],
         files=[("file", os.path.basename(audio_path), mime, audio_data)])
     last_err = None
     for attempt in range(1, max_retries + 1):
@@ -582,8 +579,10 @@ def build_subtitle_srt(regions, words) -> str:
     return "\n".join(lines)
 
 
-def subtitles_from_regions(regions, words):
-    """[(start, end, text)] — exactly the subtitles build_subtitle_srt writes."""
+def subtitles_from_regions(regions, words, speakers=False):
+    """[(start, end, text)] — exactly the subtitles build_subtitle_srt writes.
+    With speakers=True (and a transcript that has speaker_id), "[Voice n]" is
+    written where a different voice starts, for the translation steps only."""
     if not regions:
         return []
     word_list = [w for w in words if w.get("type", "word") == "word"]
@@ -596,12 +595,37 @@ def subtitles_from_regions(regions, words):
         else:
             ri += 1
     buckets[-1].extend(word_list[wi:])
+    voice, cur = {}, None
+    if speakers:
+        counts = {}
+        for w in word_list:
+            if w.get("speaker_id") is not None:
+                counts[w["speaker_id"]] = counts.get(w["speaker_id"], 0) + 1
+        voice = {sp: i for i, sp in enumerate(sorted(counts, key=lambda k: -counts[k]), 1)}
     subs = []
     for (rs, re_), bucket in zip(regions, buckets):
-        text = " ".join(t for t in (w.get("text", "").strip() for w in bucket) if t)
+        out = []
+        for w in bucket:
+            t = w.get("text", "").strip()
+            if not t:
+                continue
+            sp = w.get("speaker_id")
+            if len(voice) > 1 and sp in voice and sp != cur:
+                out.append(f"[Voice {voice[sp]}]")
+                cur = sp
+            out.append(t)
+        text = " ".join(out)
         if text:
             subs.append((rs, re_, text))
     return subs
+
+
+SPEAKER_NOTE = """=== Speakers ===
+[Voice 1], [Voice 2] … mark where a different voice starts speaking (found from the audio).
+Voice 1 speaks the most and is usually Sadhguru. Use these marks to put every line under the right
+speaker heading. Never write the [Voice n] marks in your answer.
+
+"""
 
 
 def subtitles_to_srt(subs):
@@ -782,36 +806,7 @@ class _GatewayClient:
             self._url = base + "/chat/completions"
 
         def generate_content(self, *, model, contents):
-            """Like _generate, but when the PUBLIC gateway is down (Cloudflare
-            502/521/522/523/530, server errors, no connection) and an office
-            key is set, the rest of the run moves to the Office gateway."""
-            try:
-                return self._generate(model, contents)
-            except GatewayTimeout:
-                raise
-            except RuntimeError as e:
-                if not self._switch_to_office(e):
-                    raise
             return self._generate(model, contents)
-
-        def _switch_to_office(self, err):
-            global GATEWAY_CHOICE
-            code = getattr(err, "http_code", None)
-            down = code in GATEWAY_DOWN_CODES or (code is None and "connection failed" in str(err))
-            if not down or GATEWAY_CHOICE != "public":
-                return False
-            try:
-                key, url = gateway_key("office"), gateway_url("office")
-            except Exception:
-                return False                       # no office key in .env
-            url = url.rstrip("/")
-            self._url = (url if url.endswith("/v1") else url + "/v1") + "/chat/completions"
-            self._key = key
-            GATEWAY_CHOICE = "office"
-            self.notice(f"the Public gateway is down ({str(err).splitlines()[0][:90]}) — switching to "
-                        f"the Office gateway (172.18.1.17) for the rest of this run. "
-                        f"(Office works only on the office network / VPN.)")
-            return True
 
         def _generate(self, model, contents):
             """Streams the answer (SSE) so long answers keep the connection
@@ -822,10 +817,7 @@ class _GatewayClient:
             # After one timeout in "auto", the rest of the run stays on low
             # thinking, so a long video doesn't lose ~2 min on every step.
             effort = "low" if (THINKING_MODE == "low" or self.stay_low) else None
-            # The office gateway (older LiteLLM) lets Gemini think only about a
-            # quarter as much by default (Step 1: ~2k thinking tokens vs ~8k on
-            # the public one). "high" brings it level, so ask for it there.
-            if effort is None and GATEWAY_CHOICE == "office":
+            if THINKING_MODE == "high":
                 effort = "high"
             tried_524 = 0
             last = None
@@ -893,8 +885,7 @@ class _GatewayClient:
                     body = (t.group(1).strip() if t else "an HTML error page")
                     if e.code in GATEWAY_DOWN_CODES:
                         body += (" — the gateway server behind Cloudflare is down or unreachable "
-                                 "(not a problem with your file or the pipeline; try again later "
-                                 "or choose Gateway: Office)")
+                                 "(not a problem with your file or the pipeline; try again later)")
                 err = RuntimeError(f"Gateway HTTP {e.code}: {body[:500]}")
                 err.http_code = e.code
                 raise err from e
@@ -967,19 +958,23 @@ def make_gemini_client(mode: str, model: str = None):
 
 def run_translation_steps(formatted_srt, client, model, log):
     """Step1 translate -> Step2 review -> Step3 punctuate."""
-    log("Step 1/3: Translating…")
-    p1 = load_prompt(PROMPT_STEP1)
+    has3 = prompt_name("step3") is not None
+    n = 3 if has3 else 2
+    log(f"Step 1/{n}: Translating…  (prompts {PROMPT_SETS[PROMPT_SET]['label']})")
+    p1 = load_prompt(prompt_name("step1"))
     tr = client.models.generate_content(
         model=model, contents=f"{p1}\n\n=== Formatted SRT Content ===\n{formatted_srt}").text
 
-    log("Step 2/3: Reviewing…")
-    p2 = load_prompt(PROMPT_STEP2)
+    log(f"Step 2/{n}: Reviewing…")
+    p2 = load_prompt(prompt_name("step2"))
     rev = client.models.generate_content(
         model=model,
         contents=f"{p2}\n\nEnglish text\n{formatted_srt}\n\n{LANGUAGE} Script for Tuning\n{tr}").text
 
+    if not has3:
+        return tr, rev, rev          # this prompt set has no punctuation layer
     log("Step 3/3: Punctuating…")
-    p3 = load_prompt(PROMPT_STEP3)
+    p3 = load_prompt(prompt_name("step3"))
     punc = client.models.generate_content(model=model, contents=f"{p3}\n\n{rev}").text
     return tr, rev, punc
 
@@ -1141,7 +1136,7 @@ def locate(haystack: str, needle: str, used: list):
 
 def proof_script(english, script, client, model):
     """(proofed_script, items, note) — Version 1 of each finding spliced in."""
-    prompt = load_prompt(PROMPT_PROOF) + PROOF_OUTPUT_CONTRACT
+    prompt = load_prompt(prompt_name("proof")) + PROOF_OUTPUT_CONTRACT
     payload = (f"=== English transcript ===\n{english}"
                f"\n\n=== {LANGUAGE} dubbing script ===\n{script}")
     raw = client.models.generate_content(
@@ -1161,10 +1156,10 @@ def proof_script(english, script, client, model):
     return proofed, items, note
 
 
-def write_proofed_file(path, english, proofed, items, note=""):
+def write_proofed_file(path, english, proofed, items, note="", info=""):
     located = [i for i in items if i.get("span")]
     up = LANGUAGE.upper()
-    lines = [
+    lines = ([info, ""] if info else []) + [
         "=== ENGLISH TRANSCRIPTION ===", english.strip(), "",
         f"=== PROOFED {up} TRANSLATION ===", proofed.strip(), "",
         "=== SUGGESTIONS ===",
@@ -1263,7 +1258,7 @@ def _parse_suggestions(text):
     return items, note
 
 
-def find_finished_part(parts_dir, part_en, proofing):
+def find_finished_part(parts_dir, part_en, proofing, prompts="v1", model=None):
     """A part an earlier run finished with exactly this English, from its
     files in parts_dir: {'punc', 'proofed', 'items', 'note', 'name'} or None.
     Reads the _part.json this version writes, or the older run's
@@ -1278,9 +1273,12 @@ def find_finished_part(parts_dir, part_en, proofing):
             if name.endswith("_part.json"):
                 with open(path, "r", encoding="utf-8") as f:
                     d = json.load(f)
-                if _norm_text(d.get("english")) == want and (d.get("proofed") is not None or not proofing):
+                if (_norm_text(d.get("english")) == want
+                        and (d.get("proofed") is not None or not proofing)
+                        and d.get("prompts", "v1") == prompts
+                        and (not model or not d.get("model") or d.get("model") == model)):
                     return {**d, "name": name}
-            elif name.endswith(REVIEWED_SUFFIX):
+            elif name.endswith(REVIEWED_SUFFIX) and prompts == "v1":
                 with open(path, "r", encoding="utf-8") as f:
                     rv = f.read()
                 en = _section(rv, "=== ENGLISH TRANSCRIPTION ===", f"=== {LANGUAGE.upper()} TRANSLATION ===")
@@ -1309,7 +1307,7 @@ def find_finished_part(parts_dir, part_en, proofing):
 #  The pipeline
 # ═════════════════════════════════════════════════════════════════════════════
 
-def check_setup(mode: str, proofing: bool = True, gateway: str = None):
+def check_setup(mode: str, proofing: bool = True, gateway: str = None, prompts: str = None):
     """List of problems that would stop a run (empty = ready)."""
     problems = []
     if librosa is None:
@@ -1317,15 +1315,10 @@ def check_setup(mode: str, proofing: bool = True, gateway: str = None):
     if not _has_secret("api.txt"):
         problems.append("ELEVENLABS_API_KEY is not set in .env")
     if mode == "OPENROUTER":
-        gw = gateway or GATEWAY_CHOICE
-        if gw == "office":
-            if not _clean_key(os.environ.get("GEMINI_OFFICE_API_KEY", "")):
-                problems.append("GEMINI_OFFICE_API_KEY is not set in .env (needed for the Office gateway)")
-        else:
-            if not _has_secret("openaiapi.txt"):
-                problems.append("GEMINI_API_KEY is not set in .env")
-            if not os.environ.get("GEMINI_BASE_URL"):
-                problems.append("GEMINI_BASE_URL is not set in .env")
+        if not _has_secret("openaiapi.txt"):
+            problems.append("GEMINI_API_KEY is not set in .env")
+        if not os.environ.get("GEMINI_BASE_URL"):
+            problems.append("GEMINI_BASE_URL is not set in .env")
     elif mode == "API":
         if not _has_secret("geminiapi.txt"):
             problems.append("GOOGLE_GEMINI_API_KEY is not set in .env")
@@ -1333,9 +1326,11 @@ def check_setup(mode: str, proofing: bool = True, gateway: str = None):
         problems.append("vertex_key.json is missing (needed for Gemini mode JSON)")
     if mode != "OPENROUTER" and not GENAI_AVAILABLE:
         problems.append("google-genai not installed (pip install google-genai)")
-    prompts = [PROMPT_STEP1, PROMPT_STEP2, PROMPT_STEP3] + ([PROMPT_PROOF] if proofing else [])
-    for p in prompts:
-        if find_prompt_file(p) is None:
+    pset = prompts if prompts in PROMPT_SETS else PROMPT_SET
+    names = [prompt_name(k, pset) for k in ("step1", "step2", "step3")] + \
+            ([prompt_name("proof", pset)] if proofing else [])
+    for p in names:
+        if p and find_prompt_file(p) is None:
             problems.append(f"{p}.docx is missing")
     return problems
 
@@ -1379,7 +1374,8 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
                  proofing=True, log=print, *, audio_path=None, regions=None,
                  y=None, sr=None,
                  thr_db=TR_THR_DB, hys_db=TR_HYS_DB, min_ms=TR_MIN_MS,
-                 thinking=None, reuse=True, out_dir=None, gateway=None, make_sheet=True):
+                 thinking=None, reuse=True, out_dir=None, gateway=None, make_sheet=True,
+                 prompts=None):
     """English audio/video -> final Gujarati script. Returns its path.
 
     Same stages as the Telugu tool's Run Pipeline (stop step "Proofing"):
@@ -1430,7 +1426,9 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
         english = result.get("text", "").strip() or " ".join(
             w.get("text", "").strip() for w in words if w.get("type", "word") == "word")
 
-        global THINKING_MODE, GATEWAY_CHOICE
+        global THINKING_MODE, GATEWAY_CHOICE, PROMPT_SET
+        if prompts in PROMPT_SETS:
+            PROMPT_SET = prompts
         if thinking in THINKING_CHOICES:
             THINKING_MODE = thinking
         if gateway in GATEWAYS:
@@ -1441,27 +1439,42 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
         if mode == "OPENROUTER":
             log(f"Gateway: {GATEWAY_LABELS[GATEWAY_CHOICE]}  ·  model {model_id}  ·  "
                 f"Gemini thinking: {THINKING_MODE}")
-        proofed_path = base + PROOFED_SUFFIX
+        # V2 results get their own names (<name>_V2_Proofed.txt…), so a V1 and
+        # a V2 run in the same folder never replace each other. The ElevenLabs
+        # transcript (<name>_transcript.json) stays shared.
+        obase = base + PROMPT_SETS[PROMPT_SET]["tag"]
+        run_info = (f"Made with: prompts {PROMPT_SETS[PROMPT_SET]['label']}  ·  model {model_id}  ·  "
+                    f"thinking {THINKING_MODE}  ·  {time.strftime('%Y-%m-%d %H:%M')}")
+        proofed_path = obase + PROOFED_SUFFIX
 
         # ── Long video → parts (Telugu "Long Video" rule) ───────────────────
         subs = subtitles_from_regions(regions, words)
         if not subs:
             raise ValueError("No English subtitles could be built from the regions.")
+        try:      # the exact segments, for Dub Fit later (shared by V1 and V2)
+            with open(base + SEGMENTS_SUFFIX, "w", encoding="utf-8") as f:
+                json.dump([[round(a, 3), round(b, 3), t] for a, b, t in subs], f, ensure_ascii=False)
+        except OSError:
+            pass
+        marked = {(a, b): (a, b, t) for a, b, t in subtitles_from_regions(regions, words, speakers=True)}
+        if len({w.get("speaker_id") for w in words if w.get("speaker_id") is not None}) > 1:
+            log(f"  Speakers: {len({w.get('speaker_id') for w in words if w.get('speaker_id') is not None})} "
+                f"voices found in the audio (they guide the speaker headings).")
         parts = plan_parts(subs, en_dur)
         if len(parts) > 1:
             lens = ", ".join(f"{(p[-1][1] - p[0][0]) / 60:.1f}" for p in parts)
             log(f"Long video ({en_dur / 60:.1f} min) → {len(parts)} parts of {lens} min, "
                 f"each cut at a pause (like the Telugu Long Video).")
-            parts_dir = base + "_Parts"
+            parts_dir = obase + "_Parts"
             os.makedirs(parts_dir, exist_ok=True)
         if keep_intermediate:
-            with open(base + ".srt", "w", encoding="utf-8") as f:
+            with open(obase + ".srt", "w", encoding="utf-8") as f:
                 f.write(subtitles_to_srt(subs))
         log(f"Gemini: mode {mode}, model {model_id}")
 
         all_en, all_punc, all_proofed, all_items, notes = [], [], [], [], []
         queue = [(f"{i:02d}", p) for i, p in enumerate(parts, 1)]
-        parts_dir = base + "_Parts"
+        parts_dir = obase + "_Parts"
         done = 0
         while queue:
             label, part = queue.pop(0)
@@ -1470,10 +1483,20 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
             tag = f"Part {label} ({minutes:.1f} min): " if multi else ""
             if multi:
                 os.makedirs(parts_dir, exist_ok=True)
-            pbase = (os.path.join(parts_dir, os.path.basename(base) + f"_Part{label}")
-                     if multi else base)
+            pbase = (os.path.join(parts_dir, os.path.basename(obase) + f"_Part{label}")
+                     if multi else obase)
             part_srt = subtitles_to_srt(part)
             formatted = srt_to_analysis_format(part_srt)
+            fl = formatted.split("\n")                       # same numbers, voice marks added to the text
+            k = 0
+            for i, line in enumerate(fl):
+                if k < len(part) and line.endswith(part[k][2]):
+                    mt = marked.get((part[k][0], part[k][1]), part[k])[2]
+                    fl[i] = line[: len(line) - len(part[k][2])] + mt
+                    k += 1
+            formatted = "\n".join(fl)
+            if any("[Voice " in m[2] for m in marked.values()):
+                formatted = SPEAKER_NOTE + formatted
             part_en = " ".join(t for _, _, t in part) if multi else english
             if keep_intermediate:
                 with open(pbase + "_analyzed.txt", "w", encoding="utf-8") as f:
@@ -1481,7 +1504,8 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
                 if multi:
                     with open(pbase + ".srt", "w", encoding="utf-8") as f:
                         f.write(part_srt)
-            reused = find_finished_part(parts_dir, part_en, proofing) if (reuse and multi) else None
+            reused = (find_finished_part(parts_dir, part_en, proofing, PROMPT_SET, model_id)
+                      if (reuse and multi) else None)
             if reused:
                 log(f"{tag}already finished in an earlier run ({reused['name']}) — reused, "
                     f"no Gemini credits used.")
@@ -1533,7 +1557,7 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
                 with open(pbase + REVIEWED_SUFFIX, "w", encoding="utf-8") as f:
                     f.write(f"=== ENGLISH TRANSCRIPTION ===\n{part_en}\n\n"
                             f"=== {LANGUAGE.upper()} TRANSLATION ===\n{punc}")
-            log(f"  {tag}'...' pauses after Step 3: {punc.count('...') + punc.count('…')}")
+            log(f"  {tag}'...' pauses before proofing: {punc.count('...') + punc.count('…')}")
             if proofing:
                 applied = len([i for i in items if i.get("span") and i.get("suggestions")])
                 log(f"  {tag}{applied} of {len(items)} suggestions applied")
@@ -1550,6 +1574,7 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
                 try:
                     with open(pbase + "_part.json", "w", encoding="utf-8") as f:
                         json.dump({"english": part_en, "punc": punc,
+                                   "prompts": PROMPT_SET, "model": model_id,
                                    "proofed": proofed if proofing else None,
                                    "items": [{k: (bool(v) if k == "span" else v)
                                               for k, v in it.items() if k != "part"}
@@ -1564,14 +1589,14 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
         parts = [None] * done   # how many pieces were actually joined
 
         # ── Final files: the whole talk in one script ────────────────────────
-        reviewed_path = base + REVIEWED_SUFFIX
+        reviewed_path = obase + REVIEWED_SUFFIX
         with open(reviewed_path, "w", encoding="utf-8") as f:
-            f.write(f"=== ENGLISH TRANSCRIPTION ===\n{english}\n\n"
+            f.write(f"{run_info}\n\n=== ENGLISH TRANSCRIPTION ===\n{english}\n\n"
                     f"=== {LANGUAGE.upper()} TRANSLATION ===\n" + join_parts(all_punc))
         last = reviewed_path
         if proofing:
             write_proofed_file(proofed_path, english, join_parts(all_proofed),
-                               all_items, "; ".join(notes))
+                               all_items, "; ".join(notes), info=run_info)
             last = proofed_path
             if len(parts) > 1:
                 log(f"  All {len(parts)} parts joined → {os.path.basename(proofed_path)} "
@@ -1580,9 +1605,9 @@ def run_pipeline(input_path, mode, model=None, keep_intermediate=False,
         if make_sheet:
             # A document problem never costs the finished script.
             try:
-                make_proof_doc(base, join_parts(all_proofed if proofing else all_punc),
+                make_proof_doc(obase, join_parts(all_proofed if proofing else all_punc),
                                  words, all_items, client, model_id, log,
-                                 title=os.path.basename(base))
+                                 title=os.path.basename(obase))
             except Exception as e:
                 log(f"  ⚠ The proofreading document could not be made ({e}). The script is fine; "
                     f"use 'Make proofreading doc for an earlier run…' to try again.")
@@ -1954,21 +1979,48 @@ def gujarati_from_proof_doc(docx_path, sadhguru_only=True):
         if col > 0:
             for p in tcs[0].iter(qn("w:p")):
                 s = _para_text(p).strip()
-                if s and not re.fullmatch(r"[\d:\s–\-]+", s):     # not the row number / time
+                if s and not re.fullmatch(r"[\d:\s–\-]+", s) and not s.startswith("⏱"):   # not the number / time / a note
                     speaker, any_speaker = s, True
         lines = [_para_text(p).strip() for p in tcs[col].iter(qn("w:p"))]
         text = "\n".join(l for l in lines if l)
         text = re.sub(r"[ \t]{2,}", " ", text).strip()
         if not text:
             continue
+        if sadhguru_only == "others":                 # the other speakers' lines, with who says them
+            if any_speaker and not _is_sadhguru(speaker):
+                blocks.append((speaker, text))
+            continue
         if sadhguru_only and any_speaker and not _is_sadhguru(speaker):
             skipped += 1
             continue
         blocks.append(text)
+    if sadhguru_only == "others":
+        return blocks, 0
     if not blocks:
         raise ValueError("No Sadhguru lines found in the ગુજરાતી column." if sadhguru_only
                          else "The ગુજરાતી column is empty.")
     return "\n\n".join(blocks), skipped
+
+
+def other_speaker_files(docx_path, stem):
+    """One <stem>_<speaker>.txt per other speaker (questioner, participants…),
+    their Gujarati lines only, in order: to paste with that speaker's voice.
+    Returns [(path, speaker, number of lines)]."""
+    try:
+        lines, _ = gujarati_from_proof_doc(docx_path, "others")
+    except ValueError:
+        return []
+    by = {}
+    for sp, t in lines:
+        by.setdefault(sp, []).append(t)
+    out = []
+    for sp, ts in by.items():
+        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", sp).strip("_") or "Other"
+        path = f"{stem}_{safe}.txt"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n\n".join(ts) + "\n")
+        out.append((path, sp, len(ts)))
+    return out
 
 
 def dubbing_text_from_doc(docx_path, out_path=None, sadhguru_only=True):
@@ -1983,7 +2035,8 @@ def dubbing_text_from_doc(docx_path, out_path=None, sadhguru_only=True):
         out_path = stem + DUB_SUFFIX
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(text + "\n")
-    return out_path, text, skipped
+    others = other_speaker_files(docx_path, os.path.splitext(out_path)[0]) if sadhguru_only and skipped else []
+    return out_path, text, skipped, others
 
 
 def read_proofed_file(path):
@@ -2010,6 +2063,9 @@ def doc_for_earlier_run(proofed_path, mode, model=None, log=print, gateway=None)
         base = os.path.splitext(proofed_path)[0]
     _en, script = read_proofed_file(proofed_path)
     tpath = base + TRANSCRIPT_SUFFIX
+    for ps in PROMPT_SETS.values():          # <name>_V2_Proofed.txt -> <name>_transcript.json
+        if ps["tag"] and not os.path.exists(tpath) and base.endswith(ps["tag"]):
+            tpath = base[: -len(ps["tag"])] + TRANSCRIPT_SUFFIX
     if not os.path.exists(tpath):
         raise FileNotFoundError(f"{os.path.basename(tpath)} was not found next to the script — "
                                 f"the English column and times need it.")
@@ -2028,6 +2084,1223 @@ def doc_for_earlier_run(proofed_path, mode, model=None, log=print, gateway=None)
     client, model_id = make_gemini_client(mode, model)
     return make_proof_doc(base, script, words, items, client, model_id, log,
                             title=os.path.basename(base))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Dub Fit: fit a finished Gujarati script to Sadhguru's English timing
+#  Input : a folder with <name>_transcript.json (English words + times) and the
+#          Gujarati proofreading document (<name>…Proofreading.docx).
+#  Prompt: Gujarati_Dub_Fit_Prompt.txt (the model aligns and tightens).
+#  Code  : counts Gujarati syllables, works out every block's fit, checks the
+#          model's answer and writes <name>_DubFit.docx + <name>_DubFit_Script.txt.
+# ═════════════════════════════════════════════════════════════════════════════
+DUBFIT_PROMPT = "Gujarati_Dub_Fit_Prompt"
+# v1 = the original prompt; v2 = for long scripts (shortening first, code-given budgets,
+# Rel SPS kept in 0.8–1.25, at most 1.5 s taken from a pause over 2 s, JSON answer).
+DUBFIT_PROMPTS = {"v2": ("Gujarati_Dub_Fit_Prompt_v2", "v2 · long scripts"),
+                  "v1": ("Gujarati_Dub_Fit_Prompt", "v1 · original")}
+DUBFIT_DOC_SUFFIX = "_DubFit.docx"
+DUBFIT_TXT_SUFFIX = "_DubFit_Script.txt"
+SEGMENTS_SUFFIX = "_segments.json"        # the exact English segments a run used
+DUBFIT_MIN_PAUSE = 0.25                   # seconds of silence always left before the next segment
+DUBFIT_MAX_STRETCH = 0.08                 # most the audio may be sped up afterwards
+DUBFIT_CHUNK_SEC = 8 * 60.0               # long talks are fitted in pieces of about this length
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".wma"}
+ELEVEN_API = "https://api.elevenlabs.io"
+TTS_MODELS = ["eleven_v4", "eleven_v4_turbo", "eleven_v3"]   # the ones that speak Gujarati
+# Spoken by the chosen voice to measure its speed (syllables per second).
+CALIBRATION_LINES = [
+    "જીવનમાં આપણે જે કંઈ પણ કરીએ છીએ, તે આપણી અંદરની સ્થિતિ પર આધાર રાખે છે.",
+    "જો તમે પોતાને યોગ્ય રીતે સંભાળો, તો બહારની પરિસ્થિતિઓ તમને હલાવી શકતી નથી.",
+    "ધ્યાન એટલે કંઈક કરવું નહીં, પણ એક ખાસ ગુણવત્તામાં હોવું.",
+    "તમારું શરીર, તમારું મન અને તમારી ઊર્જા, આ ત્રણેય તમારા હાથમાં છે.",
+]
+
+# ── Gujarati syllables, counted the way they are spoken ──────────────────────
+_GU_CONS = set(range(0x0A95, 0x0ABA)) | {0x0AF9}
+_GU_VOWEL = set(range(0x0A85, 0x0A95)) | {0x0AE0, 0x0AE1}
+_GU_MATRA = set(range(0x0ABE, 0x0ACD)) | {0x0AE2, 0x0AE3}
+_GU_VIRAMA, _GU_NUKTA = 0x0ACD, 0x0ABC
+_DELIVERY_TAG = re.compile(r"\[[^\]]{1,30}\]")
+
+
+def gu_syllables(text):
+    """Spoken syllables in Gujarati text: one per vowel sound; a conjunct with
+    its vowel is one; the word-final and the medial (VC_CV) inherent 'a' is
+    dropped as in speech (કરવું = 2, સમજણ = 2, મનમાં = 2); anusvara,
+    chandrabindu and a final halant add nothing. Tags like [slowly] are skipped."""
+    text = _DELIVERY_TAG.sub(" ", text or "")
+    total = 0
+    for word in re.findall(r"[઀-૿‌‍]+", text):
+        cs = [ord(c) for c in word if c not in "‌‍"]
+        units, i, n = [], 0, len(cs)
+        while i < n:
+            c = cs[i]
+            if c in _GU_VOWEL:
+                units.append("x")
+                i += 1
+            elif c in _GU_CONS:
+                i += 1
+                joined = False
+                while i < n:                       # nukta, and virama + consonant (conjunct)
+                    if cs[i] == _GU_NUKTA:
+                        i += 1
+                    elif cs[i] == _GU_VIRAMA and i + 1 < n and cs[i + 1] in _GU_CONS:
+                        i += 2
+                        joined = True
+                    else:
+                        break
+                if i < n and cs[i] in _GU_MATRA and cs[i] != _GU_VIRAMA:
+                    units.append("x")
+                    i += 1
+                elif i < n and cs[i] == _GU_VIRAMA:
+                    units.append("")
+                    i += 1
+                else:
+                    units.append("A" if joined else "a")   # 'a' after a conjunct is kept (ભાગ્ય = 2)
+            else:
+                i += 1                             # anusvara, visarga, digits…
+        if len(units) > 1 and units[-1] == "a":
+            units[-1] = ""
+        for k in range(len(units) - 2, 0, -1):
+            if units[k] == "a" and units[k - 1] and units[k + 1]:
+                units[k] = ""
+        total += sum(1 for u in units if u)
+    return total
+
+
+def _en_syllables(text):
+    if PYPHEN_AVAILABLE:
+        dic = _pyphen_module.Pyphen(lang="en")
+        return sum(len(dic.inserted(w).split("-")) for w in re.findall(r"\b[a-zA-Z]+\b", text))
+    return max(1, len(re.findall(r"[aeiouAEIOU]+", text)))
+
+
+# ── ElevenLabs voices and their speed ────────────────────────────────────────
+def _eleven(path, body=None, timeout=120, raw=False):
+    req = urllib.request.Request(
+        ELEVEN_API + path, data=json.dumps(body).encode() if body is not None else None,
+        headers={"xi-api-key": _read_key_file("api.txt"), "Content-Type": "application/json"},
+        method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as r:
+            data = r.read()
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"ElevenLabs HTTP {e.code}: {msg}") from None
+    return data if raw else json.loads(data)
+
+
+def list_voices():
+    """[(name, voice_id, language)] of the ElevenLabs account, Gujarati first."""
+    out, token = [], None
+    for _ in range(100):                     # the account has thousands of voices: load them all
+        q = "/v2/voices?page_size=100" + (f"&next_page_token={urllib.parse.quote(token)}" if token else "")
+        d = _eleven(q, timeout=60)
+        for v in d.get("voices", []):
+            lang = (v.get("labels") or {}).get("language") or ""
+            out.append((v.get("name", "").strip(), v["voice_id"], lang))
+        token = d.get("next_page_token")
+        if not d.get("has_more") or not token:
+            break
+
+    def gujarati(v):
+        return v[2] == "gu" or "guj" in v[0].lower()
+    return sorted(out, key=lambda v: (not gujarati(v), v[0].lower()))
+
+
+def search_voices(query):
+    """[(name, voice_id, language)] of the account whose name matches the query.
+    Asks ElevenLabs (all voices, not only the loaded ones); with several words,
+    a voice matching more of them comes first; a misspelt word also tries its close matches."""
+    words = [w for w in re.split(r"\s+", (query or "").strip().lower()) if len(w) >= 2]
+    found = {}
+    for q in [" ".join(words)] + (words if len(words) > 1 else []):
+        try:
+            d = _eleven("/v2/voices?page_size=100&search=" + urllib.parse.quote(q), timeout=30)
+        except Exception:
+            continue
+        for v in d.get("voices", []):
+            found[v["voice_id"]] = (v.get("name", "").strip(), v["voice_id"],
+                                    (v.get("labels") or {}).get("language") or "")
+    return sorted(found.values(), key=lambda v: (-sum(w in v[0].lower() for w in words), v[0].lower()))
+
+
+def voice_label(name, voice_id, lang=""):
+    return f"{name}{'  [' + lang + ']' if lang else ''}  ·  {voice_id}"
+
+
+def voice_id_from_label(label):
+    return (label or "").rsplit("·", 1)[-1].strip()
+
+
+def _speech_seconds(pcm, sr=24000):
+    """Length of the speech in 16-bit PCM, without the silence at both ends."""
+    y = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    if not len(y):
+        return 0.0
+    hop = sr // 100
+    frames = np.array([np.sqrt(np.mean(y[i:i + hop] ** 2)) for i in range(0, len(y) - hop + 1, hop)])
+    if not len(frames) or frames.max() <= 0:
+        return 0.0
+    on = np.where(frames > frames.max() * 0.05)[0]
+    return (on[-1] - on[0] + 1) * hop / sr if len(on) else 0.0
+
+
+def measure_voice_speed(voice_id, tts_model="eleven_v4", log=print):
+    """The voice speaks CALIBRATION_LINES; returns its Gujarati syllables per
+    second at normal pace (about 300 characters of ElevenLabs credit)."""
+    syl = secs = 0.0
+    for i, line in enumerate(CALIBRATION_LINES, 1):
+        body = {"text": line, "model_id": tts_model, "language_code": "gu"}
+        path = f"/v1/text-to-speech/{voice_id}?output_format=pcm_24000"
+        try:
+            pcm = _eleven(path, body, raw=True)
+        except RuntimeError as e:
+            if "language_code" not in str(e) and "HTTP 400" not in str(e):
+                raise
+            body.pop("language_code")
+            pcm = _eleven(path, body, raw=True)
+        s = _speech_seconds(pcm)
+        n = gu_syllables(line)
+        log(f"  line {i}: {n} syllables in {s:.2f} s")
+        syl, secs = syl + n, secs + s
+    if secs <= 0:
+        raise RuntimeError("ElevenLabs returned no audio.")
+    return syl / secs
+
+
+def voice_speed_key(voice_id, tts_model):
+    return f"{voice_id}|{tts_model}"
+
+
+# ── Inputs: English segments + the Gujarati document ─────────────────────────
+def proof_doc_rows(docx_path):
+    """[{start, speaker, english, gujarati}] from a (proofread) proofreading
+    document, suggestions accepted. Speaker and time come from the first column."""
+    from docx import Document
+    from docx.oxml.ns import qn
+    doc = Document(docx_path)
+    table = None
+    for t in doc.tables:
+        if len(t.columns) >= 3 and "ગુજરાતી" in "".join(_para_text(p) for p in t.rows[0]._tr.iter(qn("w:p"))):
+            table = t
+            break
+    if table is None:
+        raise ValueError(f"{os.path.basename(docx_path)} is not a proofreading document "
+                         f"(no table with a ગુજરાતી column).")
+    head = [" ".join(_para_text(p) for p in c._tc.iter(qn("w:p"))) for c in table.rows[0].cells]
+    gcol = next(i for i, h in enumerate(head) if "ગુજરાતી" in h)
+    ecol = next((i for i, h in enumerate(head) if "english" in h.lower()), 1)
+    rows, speaker = [], ""
+    for ti, row in enumerate(table.rows[1:], 1):
+        tcs = row._tr.findall(qn("w:tc"))
+        if gcol >= len(tcs):
+            continue
+        start = None
+        for p in tcs[0].iter(qn("w:p")):
+            s = _para_text(p).strip()
+            if re.fullmatch(r"(?:\d+:)?\d{1,2}:\d{2}", s):
+                nums = [int(x) for x in s.split(":")]
+                start = sum(v * 60 ** k for k, v in enumerate(reversed(nums)))
+            elif s and not re.fullmatch(r"[\d\s.–\-]+", s):
+                speaker = s
+        gu = "\n".join(l for l in (_para_text(p).strip() for p in tcs[gcol].iter(qn("w:p"))) if l)
+        en = " ".join(l for l in (_para_text(p).strip() for p in tcs[ecol].iter(qn("w:p"))) if l)
+        gu = re.sub(r"[ \t]{2,}", " ", gu).strip()
+        if gu or en:
+            rows.append({"start": start, "speaker": speaker or "સદ્‍ગુરુ", "english": en, "gujarati": gu, "_ti": ti})
+    if not rows:
+        raise ValueError("The document's table is empty.")
+    return rows
+
+
+def _media_for(folder, name):
+    for f in os.listdir(folder):
+        stem, ext = os.path.splitext(f)
+        if stem == name and ext.lower() in VIDEO_EXTS | AUDIO_EXTS:
+            return os.path.join(folder, f)
+    return None
+
+
+def english_segments(folder, name, words, log=print):
+    """[(start, end, text)]: the segments the pipeline run used (<name>_segments.json),
+    else regions found again in the talk's audio (default settings), else pauses
+    of half a second or more between the transcript's words."""
+    p = os.path.join(folder, name + SEGMENTS_SUFFIX)
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            segs = [tuple(s) for s in json.load(f)]
+        log(f"  English segments: {len(segs)} (saved by the pipeline run)")
+        return segs
+    media = _media_for(folder, name)
+    if media and librosa is not None:
+        audio, temp = prepare_audio(media)
+        try:
+            y, sr = librosa.load(audio, sr=None, mono=True)
+        finally:
+            if temp:
+                try:
+                    os.remove(audio)
+                except OSError:
+                    pass
+        segs = subtitles_from_regions(detect_regions(y, sr), words)
+        if len(segs) >= max(3, len(words) // 60):
+            log(f"  English segments: {len(segs)} (regions found again in {os.path.basename(media)}, "
+                f"default settings: {TR_THR_DB:g} dB / {TR_HYS_DB:g} dB / {TR_MIN_MS} ms)")
+            return segs
+        log(f"  ({os.path.basename(media)} gave too few speech regions; using the word pauses instead)")
+    W = [w for w in words if w.get("type", "word") == "word" and str(w.get("text", "")).strip()]
+    segs, cur = [], []
+    for w in W:
+        if cur and w["start"] - cur[-1]["end"] >= TR_MIN_MS / 1000:
+            segs.append((cur[0]["start"], cur[-1]["end"], " ".join(x["text"].strip() for x in cur)))
+            cur = []
+        cur.append(w)
+    if cur:
+        segs.append((cur[0]["start"], cur[-1]["end"], " ".join(x["text"].strip() for x in cur)))
+    log(f"  English segments: {len(segs)} (no audio in the folder: split at pauses of "
+        f"{TR_MIN_MS} ms or more between words)")
+    return segs
+
+
+def segments_to_rows(segs, rows, words, starts):
+    """(segments, row of each segment, how many were split). Each transcript word
+    is matched to the document paragraph whose English column holds it (the
+    English column is the transcript's own text), so every segment goes to the
+    right paragraph and speaker. A segment holding words of two paragraphs (two
+    speakers in one region) is split at the paragraph break. Falls back to the
+    paragraphs' start times if the English column can't be matched."""
+    import difflib
+    W = [w for w in words if w.get("type", "word") == "word" and str(w.get("text", "")).strip()]
+    wt, wi = [], []
+    for i, w in enumerate(W):
+        for t in _en_tokens(w["text"]):
+            wt.append(t); wi.append(i)
+    rt, rk = [], []
+    for k, r in enumerate(rows):
+        for t in _en_tokens(r["english"]):
+            rt.append(t); rk.append(k)
+    word_row = [None] * len(W)
+    if wt and rt:
+        sm = difflib.SequenceMatcher(None, wt, rt, autojunk=False)
+        for a, b, n in sm.get_matching_blocks():
+            for j in range(n):
+                if word_row[wi[a + j]] is None:
+                    word_row[wi[a + j]] = rk[b + j]
+    matched = sum(r is not None for r in word_row)
+    if not W or matched < 0.6 * len(W):          # English column unusable: use the times
+        out_row = []
+        for s0, _s1, _t in segs:
+            out_row.append(max([j for j, st in enumerate(starts) if st <= s0 + 0.5] or [0]))
+        return segs, out_row, 0
+    last = 0
+    for i in range(len(W)):                      # unmatched words follow the word before
+        if word_row[i] is None:
+            word_row[i] = last
+        last = word_row[i]
+    # the words of each segment: those that start in it (as subtitles_from_regions does)
+    seg_words = [[] for _ in segs]
+    si = 0
+    for i, w in enumerate(W):
+        while si + 1 < len(segs) and w["start"] >= segs[si + 1][0] - 0.05:
+            si += 1
+        seg_words[si].append(i)
+    out, out_row, split = [], [], 0
+    for (s0, s1, t), idx in zip(segs, seg_words):
+        if not idx:
+            out.append((s0, s1, t)); out_row.append(out_row[-1] if out_row else 0)
+            continue
+        runs = [[idx[0]]]
+        for i in idx[1:]:
+            if word_row[i] == word_row[runs[-1][-1]]:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        if len(runs) > 1:
+            split += 1
+        for n, run in enumerate(runs):
+            # the words' own times where they reach outside the region
+            a = min(s0, W[run[0]]["start"]) if n == 0 else W[run[0]]["start"]
+            b = max(s1, W[run[-1]]["end"]) if n == len(runs) - 1 else W[run[-1]]["end"]
+            out.append((a, max(b, a + 0.05), " ".join(W[i]["text"].strip() for i in run)))
+            out_row.append(word_row[run[0]])
+    return out, out_row, split
+
+
+def dubfit_pairs(folder):
+    """[(docx_path, transcript_path)] in a folder: every proofreading .docx that
+    has its <name>_transcript.json, newest document first."""
+    files = os.listdir(folder)
+    names = [f[: -len(TRANSCRIPT_SUFFIX)] for f in files if f.endswith(TRANSCRIPT_SUFFIX)]
+    out = []
+    for f in files:
+        if not f.lower().endswith(".docx") or f.startswith("~$") or DUBFIT_DOC_SUFFIX in f:
+            continue
+        stem = os.path.splitext(f)[0]
+        match = max((n for n in names if stem.startswith(n)), key=len, default=None)
+        if match:
+            out.append((os.path.join(folder, f), os.path.join(folder, match + TRANSCRIPT_SUFFIX)))
+    return sorted(out, key=lambda p: -os.path.getmtime(p[0]))
+
+
+# ── The model call ───────────────────────────────────────────────────────────
+DUBFIT_OUTPUT_CONTRACT = """
+---
+
+## HOW TO ANSWER (this replaces the OUTPUT FORMAT above: the pipeline builds Parts A–D itself)
+- The segments are already numbered (S12, S13…). Use these numbers.
+- The pipeline has already worked out each segment's Usable time and Syllable budget at this
+  voice's speed (PRECOMPUTED, below). Use them in Step 2; for a group, add the segments' budgets.
+- Return ONLY one JSON object, no other text:
+{"blocks": [
+  {"segments": "S4-S6", "speaker": "Sadhguru",
+   "team_gujarati": "the team's Gujarati for this block, copied exactly",
+   "final_gujarati": "the Gujarati to speak (with a delivery tag at the start if one was added)",
+   "fix": "fits | stretch | merged | tightened | tag | needs_translator | mismatch",
+   "speed_up_pct": 0,
+   "what_changed": "one short line in English naming the rule(s), or empty",
+   "meaning": "same, or the exact concern",
+   "review_reason": "for needs_translator / mismatch: why a human must look; else empty",
+   "options": ["up to 2 suggested options, only for needs_translator"]}
+]}
+- Cover EVERY segment exactly once, in order. Every word of the team's Gujarati must be in
+  exactly one block's team_gujarati, in order: nothing dropped, nothing added.
+- A block that already fits: final_gujarati = team_gujarati, fix = "fits".
+- A merged block gives its whole range ("S7-S8"). An English segment with no Gujarati:
+  team_gujarati = "", fix = "mismatch".
+"""
+
+
+def _squash(s):
+    return re.sub(r"[\s\W_]+", "", _DELIVERY_TAG.sub("", s or ""))
+
+
+def _strip_paste_sections(prompt):
+    i = prompt.rfind("## INPUT 1: ENGLISH SEGMENTS")
+    return prompt[:i].rstrip() if i > 0 else prompt.rstrip()
+
+
+def _seg_range(text, lo, hi):
+    """'S4-S6' -> (4, 6), checked against the chunk's numbers."""
+    m = re.search(r"S?\s*(\d+)\s*(?:[-–—]|to)\s*S?\s*(\d+)", text or "") or re.search(r"S?\s*(\d+)", text or "")
+    if not m:
+        return None
+    a = int(m.group(1))
+    b = int(m.group(2)) if m.lastindex and m.lastindex >= 2 else a
+    a, b = min(a, b), max(a, b)
+    return (a, b) if lo <= a and b <= hi else None
+
+
+def _usable_and_rel(xs, avg, v2):
+    """Usable seconds and Rel SPS of a group of segments (the prompt's Step 2 rules)."""
+    last = xs[-1]
+    spare = max(0.0, last["gap"] - DUBFIT_MIN_PAUSE)
+    if v2 and last["gap"] > 2.0:
+        spare = min(spare, 1.5)
+    usable = (last["end"] - xs[0]["start"]) + spare
+    dur = sum(x["dur"] for x in xs)
+    rel = (sum(x["syl"] for x in xs) / dur) / (avg[xs[0]["en_speaker"]] or 1.0) if dur else 1.0
+    if v2:
+        rel = min(1.4, max(0.8, rel))
+    return usable, rel
+
+
+DUBFIT_PAUSE_SEC = 0.4      # a "..." in the middle of a line costs about this much speaking time
+DUBFIT_FAST_MAX = 1.25      # a line up to this fit can be saved with [fast]…[/fast] (prompt step 3d)
+DUBFIT_V2_STRETCH = 0.08    # v2: a line up to 8% long still fits (small speed-up)
+DUBFIT_FIX_BATCH = 20       # too-long lines per pass-2 call
+_MID_PAUSE = re.compile(r"(?:\.\.\.|…)(?=\s*[^\s.…])")
+_FAST_TAGS = re.compile(r"\[/?fast\]", re.I)
+
+
+def gu_load(text, sps, free=0):
+    """Speaking load of a Gujarati line in syllables: its spoken syllables plus
+    the time of each '...' pause in the middle of the line that does not sit on
+    one of the line's own real pauses (`free`: those are already in its time)."""
+    extra = max(0, len(_MID_PAUSE.findall(text or "")) - free)
+    return gu_syllables(text) + extra * DUBFIT_PAUSE_SEC * sps
+
+
+def _free_pauses(xs):
+    """Real pauses inside a group of segments (gaps of 0.3 s or more between them)."""
+    return sum(1 for x in xs[:-1] if x["gap"] >= 0.3)
+
+
+def _prompt_sections(text, *heads):
+    """The parts of the prompt file under '## <head>…' headings, in file order."""
+    parts = re.split(r"(?m)^(?=## )", text or "")
+    return "\n".join(p.rstrip() for p in parts if any(p.startswith("## " + h) for h in heads))
+
+
+def _ask_json(client, model_id, prompt, key, log, what):
+    for attempt in (1, 2):
+        if attempt == 2:
+            log(f"  {what} — again (the answer was not valid JSON)…")
+        raw = client.models.generate_content(model=model_id, contents=prompt).text
+        try:
+            got = _parse_json_reply(raw).get(key)
+        except (ValueError, AttributeError):
+            got = None
+        if isinstance(got, list):
+            return got
+    raise RuntimeError(f"The model's answer for {what} could not be read.")
+
+
+def _dubfit_two_pass(rows, info, seg_row, chunks, avg, spk_sps, client, model_id, prompt_text, log):
+    """v2: pass 1 the model only splits each paragraph into sentence blocks and
+    matches them to English segments; the code counts every block, shares time
+    with a neighbour and allows up to 8% speed-up; pass 2 the model tightens only
+    the lines still too long, with their exact numbers. Returns (blocks, notes)."""
+    notes = []
+    role = _prompt_sections(prompt_text, "ROLE")
+    align_rules = _prompt_sections(prompt_text, "STEP 1")
+    fix_rules = _prompt_sections(prompt_text, "STEP 3", "STEP 4", "STEP 6")
+    if not align_rules or not fix_rules:
+        notes.append("the prompt's '## STEP 1' / '## STEP 3, 4, 6' headings were not found; "
+                     "both passes got the whole prompt")
+        align_rules = fix_rules = prompt_text
+
+    row_segs = {}
+    for x in info:
+        row_segs.setdefault(seg_row[x["n"] - 1], []).append(x)
+
+    def fit_of(rng, text):
+        xs = info[rng[0] - 1: rng[1]]
+        usable, rel = _usable_and_rel(xs, avg, True)
+        sps = spk_sps[xs[0]["en_speaker"]]
+        budget = max(usable * sps * rel, 0.1)
+        return gu_load(text, sps, _free_pauses(xs)) / budget, budget
+
+    def en_line(x):
+        return f"S{x['n']} [{x['dur']:.2f}s, pause after {x['gap']:.2f}s] {x['text']}"
+
+    # ── Pass 1: align (sentence blocks per paragraph) ──────────────────────
+    blocks, prev_end = [], 0
+    for ci, ks in enumerate(chunks, 1):
+        ask = []
+        for k in ks:
+            r, xs = rows[k], row_segs.get(k)
+            if not r["gujarati"]:
+                continue
+            if not xs:                      # Gujarati with no English of its own
+                at = max(prev_end, 1)
+                blocks.append({"_range": (at, at), "_row": k, "_no_segment": True,
+                               "team_gujarati": r["gujarati"], "final_gujarati": r["gujarati"],
+                               "fix": "mismatch", "meaning": "same", "what_changed": ""})
+                notes.append(f"paragraph at {_clock(r['start'])} has no English segment of its own; "
+                             f"kept at S{at} and flagged")
+                continue
+            prev_end = xs[-1]["n"]
+            sentences = [s for s in re.split(r"(?<=[.?!।])\s+", r["gujarati"]) if s.strip()]
+            if len(xs) == 1 or len(sentences) == 1 or \
+                    fit_of((xs[0]["n"], xs[-1]["n"]), r["gujarati"])[0] <= 1.0:   # fits: nothing to split
+                blocks.append({"_range": (xs[0]["n"], xs[-1]["n"]), "_row": k, "team_gujarati": r["gujarati"],
+                               "final_gujarati": r["gujarati"], "fix": "fits", "meaning": "same", "what_changed": ""})
+            else:
+                blocks.append({"_ask": k})
+                ask.append(k)
+        if not ask:
+            continue
+        paras = []
+        for k in ask:
+            xs = row_segs[k]
+            paras.append(f"P{k + 1} ({xs[0]['en_speaker']}): segments S{xs[0]['n']}–S{xs[-1]['n']}\n" +
+                         "\n".join(en_line(x) for x in xs) + f"\nGujarati: {rows[k]['gujarati']}")
+        prompt = (role + "\n\n" + align_rules + """
+
+---
+
+## YOUR TASK NOW (pass 1 of 2: ALIGN ONLY)
+Do only STEP 1. Do NOT change, shorten or fix any Gujarati: that is pass 2, done by the pipeline later.
+For each paragraph below, split its Gujarati into blocks and give each block its English segments.
+- A block is one or more COMPLETE Gujarati sentences (normally ONE sentence), copied EXACTLY.
+- A paragraph's blocks, in order, are the whole paragraph text: nothing dropped, added or changed.
+- Each block's segments are a range ("S4-S6", or "S7") inside that paragraph's segments, in order.
+  Together they cover all of the paragraph's segments: no gaps, no overlaps.
+Return ONLY JSON:
+{"paragraphs": [{"p": 3, "blocks": [{"segments": "S4-S6", "gujarati": "…"}, {"segments": "S7", "gujarati": "…"}]}]}
+
+## PARAGRAPHS
+""" + "\n\n".join(paras))
+        log(f"  Pass 1 (align) piece {ci}/{len(chunks)}: {len(ask)} paragraph(s)…")
+        got = _ask_json(client, model_id, prompt, "paragraphs", log, f"pass 1 piece {ci}")
+        by_p = {}
+        for g in got:
+            try:
+                by_p[int(str(g.get("p")).lstrip("Pp")) - 1] = g.get("blocks") or []
+            except (TypeError, ValueError):
+                pass
+        for i, b in enumerate(blocks):
+            k = b.get("_ask")
+            if k is None or k not in ask:
+                continue
+            xs = row_segs[k]
+            lo, hi = xs[0]["n"], xs[-1]["n"]
+            parts, ok, nxt = [], True, lo
+            for pb in by_p.get(k, []):
+                rng = _seg_range(str(pb.get("segments", "")), lo, hi)
+                if not rng or rng[0] != nxt:
+                    ok = False
+                    break
+                parts.append((rng, str(pb.get("gujarati") or "").strip()))
+                nxt = rng[1] + 1
+            if ok and (nxt != hi + 1 or _squash(" ".join(t for _, t in parts)) != _squash(rows[k]["gujarati"])):
+                ok = False
+            if ok and parts:
+                blocks[i] = [{"_range": rng, "_row": k, "team_gujarati": t, "final_gujarati": t,
+                              "fix": "fits", "meaning": "same", "what_changed": ""} for rng, t in parts]
+            else:
+                notes.append(f"pass 1: paragraph at {_clock(rows[k]['start'])} could not be split reliably "
+                             f"(text or segments did not add up); kept as one block")
+                blocks[i] = [{"_range": (lo, hi), "_row": k, "team_gujarati": rows[k]["gujarati"],
+                              "final_gujarati": rows[k]["gujarati"], "fix": "fits", "meaning": "same",
+                              "what_changed": ""}]
+    flat = []
+    for b in blocks:
+        flat.extend(b if isinstance(b, list) else [b])
+    blocks = flat
+
+    # ── Code: count, share time with a neighbour (3a), speed-up (3b) ───────
+    def too_long(b, limit=1 + DUBFIT_V2_STRETCH):
+        return fit_of(b["_range"], b["final_gujarati"])[0] > limit
+
+    i = 0
+    while i < len(blocks):
+        b = blocks[i]
+        if not b.get("_no_segment") and too_long(b):
+            for j in (i + 1, i - 1):
+                if not (0 <= j < len(blocks)):
+                    continue
+                o = blocks[j]
+                if o.get("_no_segment") or o["_row"] != b["_row"]:
+                    continue
+                first, second = (b, o) if j > i else (o, b)
+                if info[first["_range"][1] - 1]["gap"] > 1.5:
+                    continue                       # an intentional pause: don't borrow across it
+                if fit_of(o["_range"], o["final_gujarati"])[0] >= 0.85:
+                    continue
+                rng = (first["_range"][0], second["_range"][1])
+                text = first["final_gujarati"] + " " + second["final_gujarati"]
+                merged = {"_range": rng, "_row": b["_row"], "team_gujarati": text, "final_gujarati": text,
+                          "fix": "merged", "meaning": "same",
+                          "what_changed": f"3a: shared time with the next/previous line"}
+                lo_i = min(i, j)
+                blocks[lo_i: lo_i + 2] = [merged]
+                i = lo_i
+                break
+            else:
+                i += 1
+                continue
+            continue
+        i += 1
+
+    # ── Pass 2: shorten the too-long lines (the prompt's STEP 3 rules) ──────
+    sps = spk_sps["Sadhguru"]
+    pause_syl = DUBFIT_PAUSE_SEC * sps
+
+    def load_of(b):
+        xs = info[b["_range"][0] - 1: b["_range"][1]]
+        return gu_load(b["final_gujarati"], spk_sps[xs[0]["en_speaker"]], _free_pauses(xs))
+
+    todo = [i for i, b in enumerate(blocks) if not b.get("_no_segment") and too_long(b)]
+    for s0 in range(0, len(todo), DUBFIT_FIX_BATCH):
+        batch = todo[s0: s0 + DUBFIT_FIX_BATCH]
+        items = []
+        for i in batch:
+            b = blocks[i]
+            f, budget = fit_of(b["_range"], b["final_gujarati"])
+            xs = info[b["_range"][0] - 1: b["_range"][1]]
+            a, z = b["_range"]
+            items.append(f"#{i}  S{a}{'' if a == z else f'–S{z}'}  ({xs[0]['en_speaker']}) · "
+                         f"about {(f - 1) * 100:.0f}% too long\n"
+                         f"English: {' '.join(x['text'] for x in xs)}\n"
+                         f"Gujarati: {b['final_gujarati']}")
+        prompt = (role + "\n\n" + fix_rules + """
+
+---
+
+## YOUR TASK NOW
+These lines are longer than their time. Shorten each one as much as you can WITHOUT changing the meaning,
+using only the STEP 3 changes and keeping every STEP 4 rule. A little shorter is fine. If it cannot be
+shortened safely, return it exactly as it is. Never add tags; never remove a "...".
+Return ONLY JSON:
+{"fixes": [{"id": 7, "final": "…", "what_changed": "Rule 1: dropped ખરેખર", "meaning": "same"}]}
+
+## LINES
+""" + "\n\n".join(items))
+        log(f"  Shortening {len(batch)} too-long line(s)…")
+        got = _ask_json(client, model_id, prompt, "fixes", log, "shortening")
+        for g in got:
+            try:
+                i = int(str(g.get("id")).lstrip("#"))
+            except (TypeError, ValueError):
+                continue
+            if i not in batch:
+                continue
+            b = blocks[i]
+            old, new = b["final_gujarati"], str(g.get("final") or "").strip()
+            if not new or re.sub(r"\s+", "", new) == re.sub(r"\s+", "", old):
+                continue
+            problem = None
+            if str(g.get("meaning") or "same").strip().lower() not in ("same", "✅ same", "✅", ""):
+                problem = "the model said the meaning changed"
+            elif gu_load(new, sps) >= gu_load(old, sps):
+                problem = "it was not shorter"
+            else:
+                problem = _cut_problem(old, new)
+            if problem:
+                notes.append(f"S{b['_range'][0]}: the shorter version was not used ({problem}); kept the original")
+                continue
+            b["final_gujarati"] = new
+            b["fix"] = "shortened"
+            b["what_changed"] = str(g.get("what_changed") or "")
+    for b in blocks:
+        a, z = b["_range"]
+        b["segments"] = f"S{a}" if a == z else f"S{a}-S{z}"
+    return blocks, notes
+
+
+def _cut_problem(old, new):
+    """A rule the shorter line breaks (checked by code), or None."""
+    _F = re.compile(r"\[/?fast\]", re.I)
+    if len(_F.findall(new)) < len(_F.findall(old)) or len(_F.findall(new)) > len(_F.findall(old)):
+        return "a [fast] tag was added or removed"
+    if len(re.findall(r"\.\.\.|…", new)) < len(re.findall(r"\.\.\.|…", old)):
+        return "a '...' pause was removed"
+    if old.count("કેવી રીતે") > new.count("કેવી રીતે"):
+        return "કેવી રીતે (how) was shortened"
+    for w1, w2 in (("જ્યારે", "ત્યારે"), ("એનો અર્થ", "એવો")):
+        if old.count(w1) <= old.count(w2) and new.count(w1) > new.count(w2):
+            return f"the pair {w1}…{w2} was broken"
+        if old.count(w2) <= old.count(w1) and new.count(w2) > new.count(w1) and w1 == "જ્યારે":
+            return f"the pair {w1}…{w2} was broken"
+    for full, short in (("લાગે છે કે", "લાગે કે"), ("નથી હોતાં", "નથી."), ("ભૂલી ગયા", "ભૂલ્યા"),
+                        ("ભૂલી ગઈ", "ભૂલી."), ("પૂછે છે", "પૂછે,")):
+        if old.count(full) > new.count(full) and new.count(short) > old.count(short):
+            return f"a clipped verb ({full} → {short})"
+    return None
+
+
+def run_dub_fit(docx_path, sps, *, sps_other=None, model=None, voice_desc="", log=print, out_dir=None, thinking=None,
+                prompt_ver="v2"):
+    """Dub Fit for one proofreading document. Returns (docx_out, txt_out)."""
+    global THINKING_MODE
+    if thinking in THINKING_CHOICES:
+        THINKING_MODE = thinking
+    if prompt_ver not in DUBFIT_PROMPTS:
+        prompt_ver = "v2"
+    v2 = prompt_ver == "v2"
+    folder = os.path.dirname(os.path.abspath(docx_path))
+    stem = os.path.splitext(os.path.basename(docx_path))[0]
+    names = [f[: -len(TRANSCRIPT_SUFFIX)] for f in os.listdir(folder) if f.endswith(TRANSCRIPT_SUFFIX)]
+    name = max((n for n in names if stem.startswith(n)), key=len, default=None)
+    if not name:
+        raise FileNotFoundError(f"No <name>{TRANSCRIPT_SUFFIX} for {os.path.basename(docx_path)} "
+                                f"in its folder (the English and the times come from it).")
+    if not sps or sps <= 0:
+        raise ValueError("The voice speed (syllables per second) is missing: measure the voice or type it.")
+    with open(os.path.join(folder, name + TRANSCRIPT_SUFFIX), encoding="utf-8") as f:
+        data = json.load(f)
+    words = (data.get("result") or data).get("words") or []
+    rows = proof_doc_rows(docx_path)
+    segs = english_segments(folder, name, words, log)
+    if not segs:
+        raise ValueError("No English segments could be built from the transcript.")
+    spk_sps = {"Sadhguru": sps, "Questioner": sps_other or sps}     # each speaker's voice speed
+    log(f"  Gujarati document: {len(rows)} paragraph(s)  ·  voice speed {sps:.2f} syllables/sec" +
+        (f" (Sadhguru), {sps_other:.2f} (other speaker)" if sps_other else ""))
+
+    starts = [r["start"] for r in rows]
+    for k in range(len(starts)):
+        if starts[k] is None:
+            starts[k] = starts[k - 1] if k else 0.0
+    segs, seg_row, split = segments_to_rows(segs, rows, words, starts)
+    if split:
+        log(f"  {split} English segment(s) held two paragraphs (e.g. two speakers): split at the paragraph break")
+
+    # Per-segment numbers (the 8 fields of the prompt) and per-speaker average speed.
+    info = []
+    for i, (s0, s1, t) in enumerate(segs):
+        dur = max(s1 - s0, 0.001)
+        gap = max(0.0, segs[i + 1][0] - s1) if i + 1 < len(segs) else 0.0
+        syl = _en_syllables(t)
+        spk = rows[seg_row[i]]["speaker"]
+        info.append({"n": i + 1, "start": s0, "end": s1, "text": t, "dur": dur, "gap": gap,
+                     "syl": syl, "sps": syl / dur, "words": len(re.findall(r"\b\w+\b", t)),
+                     "speaker": spk, "en_speaker": "Sadhguru" if _is_sadhguru(spk) else "Questioner"})
+    avg = {}
+    for sp in {x["en_speaker"] for x in info}:
+        xs = [x for x in info if x["en_speaker"] == sp and x["words"]]
+        avg[sp] = (sum(x["syl"] for x in xs) / sum(x["dur"] for x in xs)) if xs else 1.0
+    for x in info:
+        x["rel"] = x["sps"] / (avg[x["en_speaker"]] or 1.0)
+        x["usable"], rel = _usable_and_rel([x], avg, v2)
+        x["budget"] = x["usable"] * spk_sps[x["en_speaker"]] * rel
+
+    # Pieces of about DUBFIT_CHUNK_SEC, cut between document rows.
+    chunks, cur, t0 = [], [], None
+    for k, r in enumerate(rows):
+        st = starts[k]
+        if cur and t0 is not None and st - t0 >= DUBFIT_CHUNK_SEC:
+            chunks.append(cur)
+            cur, t0 = [], None
+        if t0 is None:
+            t0 = st
+        cur.append(k)
+    if cur:
+        chunks.append(cur)
+
+    client, model_id = make_gemini_client("OPENROUTER", model)
+    if hasattr(client.models, "on_notice"):
+        client.models.on_notice = log
+    pname, plabel = DUBFIT_PROMPTS[prompt_ver]
+    base_prompt = _strip_paste_sections(load_prompt(pname))
+    base_prompt = re.sub(r"(GUJ_BASE_SPS\s*=\s*)\[FILL IN\]", lambda m: f"{m.group(1)}{sps:.2f}", base_prompt)
+    log(f"  Prompt {plabel}  ·  model {model_id}  ·  {len(chunks)} piece(s)")
+
+    # Each paragraph's own fit, before any change: a piece where every paragraph
+    # fits needs no model call (Dub Fit is meant for scripts that are too long).
+    row_segs = {}
+    for x in info:
+        row_segs.setdefault(seg_row[x["n"] - 1], []).append(x)
+    row_fit = {}
+    for k, xs in row_segs.items():
+        u, rel = _usable_and_rel(xs, avg, v2)
+        ksps = spk_sps[xs[0]["en_speaker"]]
+        row_fit[k] = (gu_load(rows[k]["gujarati"], ksps) if v2 else gu_syllables(rows[k]["gujarati"])) \
+            / max(u * ksps * rel, 0.1)
+    too_long_rows = [k for k, f in row_fit.items() if f > 1.0]
+    log(f"  Before fitting: {len(too_long_rows)} of {len(row_fit)} paragraph(s) longer than their time")
+
+    if v2:
+        blocks, notes = _dubfit_two_pass(rows, info, seg_row, chunks, avg, spk_sps, client, model_id, base_prompt, log)
+    else:
+        blocks, notes = [], []
+    for ci, ks in enumerate([] if v2 else chunks, 1):
+        kset = set(ks)
+        cinfo = [x for x in info if seg_row[x["n"] - 1] in kset]
+        if not cinfo:
+            continue
+        lo, hi = cinfo[0]["n"], cinfo[-1]["n"]
+        en_lines, prev = [], None
+        for x in cinfo:
+            if x["en_speaker"] != prev:
+                en_lines.append(("" if prev is None else "\n") + f"{x['en_speaker']}:")
+                prev = x["en_speaker"]
+            en_lines.append(f"S{x['n']} [{x['dur']:.2f}s][{x['gap']:.2f}s][{x['gap'] / x['dur'] * 100:.0f}%]"
+                            f"[{x['dur'] + x['gap']:.2f}s][{x['syl']}][{x['sps']:.2f}][{x['rel']:.2f}]"
+                            f"[{x['words']}] {x['text']}")
+        pre = [f"S{x['n']}: usable {x['usable']:.2f}s, syllable budget {x['budget']:.1f}" for x in cinfo]
+        gu_lines, prev = [], None
+        for k in ks:
+            r = rows[k]
+            if not r["gujarati"]:
+                continue
+            if r["speaker"] != prev:
+                gu_lines.append(f"{r['speaker']}:")
+                prev = r["speaker"]
+            gu_lines.append(r["gujarati"] + "\n")
+        source_gu = "\n".join(r["gujarati"] for r in (rows[k] for k in ks) if r["gujarati"])
+        prompt = (base_prompt + "\n" + ("" if v2 else DUBFIT_OUTPUT_CONTRACT) +
+                  ("\n## INPUT 3: PRECOMPUTED (at this voice's speed)\n" if v2 else
+                   "\n## PRECOMPUTED (at this voice's speed)\n") + "\n".join(pre) +
+                  "\n\n## INPUT 1: ENGLISH SEGMENTS\n" + "\n".join(en_lines) +
+                  "\n\n## INPUT 2: FULL GUJARATI SCRIPT\n" + "\n".join(gu_lines))
+        tag = f"piece {ci}/{len(chunks)} (S{lo}–S{hi}, {_clock(cinfo[0]['start'])}–{_clock(cinfo[-1]['end'])})"
+        if not any(k in too_long_rows for k in ks if k in row_segs) and all(
+                rows[k]["gujarati"] == "" or k in row_segs for k in ks):
+            log(f"  Dub Fit {tag}: every paragraph already fits, no model call")
+            for k in ks:
+                xs = row_segs.get(k)
+                if xs:
+                    blocks.append({"segments": f"S{xs[0]['n']}-S{xs[-1]['n']}", "_range": (xs[0]["n"], xs[-1]["n"]),
+                                   "team_gujarati": rows[k]["gujarati"], "final_gujarati": rows[k]["gujarati"],
+                                   "fix": "fits", "meaning": "same", "what_changed": ""})
+            continue
+        reply = None
+        for attempt in (1, 2):
+            log(f"  Dub Fit {tag}{'' if attempt == 1 else ' — again (the answer was not valid JSON)'}…")
+            raw = client.models.generate_content(model=model_id, contents=prompt).text
+            try:
+                reply = _parse_json_reply(raw).get("blocks")
+            except (ValueError, AttributeError):
+                reply = None
+            if isinstance(reply, list) and reply:
+                break
+        if not isinstance(reply, list) or not reply:
+            raise RuntimeError(f"The model's answer for {tag} could not be read.")
+
+        covered, prev_end = [], lo - 1
+        for b in reply:
+            rng = _seg_range(str(b.get("segments", "")), lo, hi)
+            if not rng:
+                if not str(b.get("team_gujarati") or b.get("final_gujarati") or "").strip():
+                    continue
+                at = min(max(prev_end, lo), hi)        # keep the text, next to the block before it
+                b["_range"] = (at, at)
+                b["_no_segment"] = True
+                blocks.append(b)
+                notes.append(f"{tag}: the model gave no segment number for "
+                             f"\"{str(b.get('team_gujarati'))[:60]}\"; kept it at S{at} and flagged it")
+                continue
+            covered += list(range(rng[0], rng[1] + 1))
+            prev_end = rng[1]
+            b["_range"] = rng
+            blocks.append(b)
+        missing = sorted(set(range(lo, hi + 1)) - set(covered))
+        twice = sorted({n for n in covered if covered.count(n) > 1})
+        if missing:
+            notes.append(f"{tag}: the model left out segment(s) " + ", ".join(f"S{n}" for n in missing))
+        if twice:
+            notes.append(f"{tag}: segment(s) in two blocks: " + ", ".join(f"S{n}" for n in twice))
+        import difflib
+        team = "".join(_squash(b.get("team_gujarati")) for b in reply if b.get("_range"))
+        ratio = difflib.SequenceMatcher(None, _squash(source_gu), team, autojunk=False).ratio()
+        if ratio < 0.97:
+            notes.append(f"{tag}: the model's 'team Gujarati' matches the document only {ratio:.0%} "
+                         f"(text dropped, added or changed while aligning)")
+
+    # Code check of every block.
+    flagged = 0
+    stretch = DUBFIT_V2_STRETCH if v2 else DUBFIT_MAX_STRETCH
+    for b in blocks:
+        a, z = b["_range"]
+        xs = info[a - 1: z]
+        bsps = spk_sps[xs[0]["en_speaker"]]
+        cnt = (lambda t, _f=_free_pauses(xs), _s=bsps: gu_load(t, _s, _f)) if v2 else gu_syllables
+        usable, rel = _usable_and_rel(xs, avg, v2)
+        budget = max(usable * bsps * rel, 0.1)
+        team, final = str(b.get("team_gujarati") or ""), str(b.get("final_gujarati") or "")
+        b.update(start=xs[0]["start"], usable=usable, budget=budget, english=" ".join(x["text"] for x in xs),
+                 speaker_gu=xs[0]["speaker"], speaker_en=xs[0]["en_speaker"],
+                 fit_before=cnt(team) / budget, fit_after=cnt(final) / budget)
+        fit = b["fit_after"]
+        b["status"] = ("too short" if fit < 0.75 else "fits" if fit <= 1.0
+                       else "fits with stretch" if fit <= 1 + stretch else "too long")
+        b["speed_up"] = math.ceil((fit - 1) * 100) if 1.0 < fit <= 1 + stretch else 0
+        if v2:
+            b["status"] = {"too short": "fits", "fits with stretch": "fits (a little fast)",
+                           "too long": "still long"}.get(b["status"], b["status"])
+        fix = str(b.get("fix") or "").lower()
+        reasons = []
+        if b.get("_no_segment"):
+            reasons.append("the model gave this line no English segment: check where it belongs and its timing")
+        if fix in ("needs_translator", "mismatch"):
+            reasons.append(str(b.get("review_reason") or fix.replace("_", " ")))
+        if v2 and b["status"] == "still long":
+            reasons.append(f"still about {(fit - 1) * 100:.0f}% long" +
+                           (" after shortening" if b.get("fix") == "shortened" else
+                            ": could not be shortened without changing the meaning"))
+        if not v2 and b["status"] == "too long" and fix not in ("needs_translator", "mismatch"):
+            reasons.append(f"still too long by the code's count (fit {fit:.2f}: {cnt(final):.0f} "
+                           f"syllables for a budget of {budget:.1f}); the model marked it '{fix or '?'}'")
+        if re.search(r"સદ્?ગુરુ", final) and "સદ્‍ગુરુ" not in final:
+            reasons.append("spelling: write સદ્‍ગુરુ (rule 11)")
+        if "જાતને" in final:
+            reasons.append("uses જાતને: write પોતાને (rule 12)")
+        meaning = str(b.get("meaning") or "same")
+        if meaning.strip().lower() not in ("same", "✅ same", "✅", ""):
+            reasons.append("meaning: " + meaning)
+        b["reasons"] = reasons
+        b["changed"] = re.sub(r"\s+", "", team) != re.sub(r"\s+", "", final)   # a tag or "…" counts
+        flagged += bool(reasons)
+
+    out_base = os.path.join(out_dir or folder, re.sub(r"(?:_| - )Proofreading.*$", "", stem))
+    if not v2:
+        out_base += "_PromptV1"
+    title = os.path.basename(out_base)
+    made = (f"Made with: Dub Fit prompt {plabel}  ·  model {model_id}  ·  thinking {THINKING_MODE}  ·  "
+            f"voice {voice_desc or '?'} at {sps:.2f}" + (f" / {sps_other:.2f}" if sps_other else "") +
+            f" syllables/sec  ·  {time.strftime('%Y-%m-%d %H:%M')}")
+    doc_path = (write_dubfit_into_doc(docx_path, out_base + DUBFIT_DOC_SUFFIX, rows, blocks, made) if v2 else
+                write_dubfit_doc(out_base + DUBFIT_DOC_SUFFIX, title, made, blocks, notes, stretch))
+    if v2:
+        el_path, _, _, others = dubbing_text_from_doc(doc_path, out_base + "_DubFit_ForElevenLabs.txt")
+        log(f"  Clean Gujarati for ElevenLabs (all changes accepted): Sadhguru → {el_path}")
+        for op, sp, n in others:
+            log(f"    {sp} ({n} line(s)) → {op}")
+    txt_path = out_base + DUBFIT_TXT_SUFFIX
+    with open(txt_path, "w", encoding="utf-8") as f:
+        need = [b for b in blocks if b["reasons"]]
+        num = {id(b): i for i, b in enumerate(need, 1)}
+        f.write(made + (f"\n\n{len(need)} line(s) still long, left as they are: marked ⚠ #n (list at the end)."
+                        if v2 else f"\n\n{len(need)} line(s) need a human: marked ⚠ #n in the Check column "
+                                   f"(reasons at the end).") +
+                "\n\nS# | Speaker | Max seconds | Speed-up % | Check | Final Gujarati\n")
+        for b in blocks:
+            a, z = b["_range"]
+            seg = f"S{a}" if a == z else f"S{a}-S{z}"
+            chk = f"⚠ #{num[id(b)]}" if id(b) in num else "OK"
+            f.write(f"{seg} | {b['speaker_gu']} | {b['usable']:.2f} | {b['speed_up']} | {chk} | "
+                    f"{' '.join(str(b.get('final_gujarati') or '').split())}\n")
+        if need:
+            f.write("\nSTILL LONG\n" if v2 else "\nNEEDS A HUMAN\n")
+            for b in need:
+                a, z = b["_range"]
+                f.write(f"⚠ #{num[id(b)]}  S{a}{'' if a == z else f'-S{z}'}  ({_clock(b['start'])}, "
+                        f"{b['speaker_gu']}): {'; '.join(b['reasons'])}\n")
+    counts = {}
+    for b in blocks:
+        counts[b["status"]] = counts.get(b["status"], 0) + 1
+    log(f"  {len(blocks)} block(s): " + ", ".join(f"{v} {k}" for k, v in counts.items()) +
+        f"  ·  {sum(b['changed'] for b in blocks)} changed  ·  {flagged} " + ("still long" if v2 else "need a human"))
+    for n in notes:
+        log("  ⚠ " + n)
+    log(f"  Dub Fit doc → {doc_path}")
+    log(f"  Script for voice generation → {txt_path}")
+    return doc_path, txt_path
+
+
+def write_dubfit_into_doc(src_docx, out_path, rows, blocks, made):
+    """v2: a copy of the team's proofreading document (English, time, everything)
+    with Dub Fit's changes in the ગુજરાતી column as real Word suggestions
+    (Review → Accept / Reject), and a comment on every line that is still long."""
+    import copy
+    import difflib
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
+    from docx.text.run import Run
+
+    doc = Document(src_docx)
+    table = next(t for t in doc.tables if len(t.columns) >= 3 and "ગુજરાતી" in
+                 "".join(_para_text(p) for p in t.rows[0]._tr.iter(qn("w:p"))))
+    head = [" ".join(_para_text(p) for p in c._tc.iter(qn("w:p"))) for c in table.rows[0].cells]
+    gcol = next(i for i, h in enumerate(head) if "ગુજરાતી" in h)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    sid = [90000]
+    KEEP = {qn("w:pPr"), qn("w:commentRangeStart"), qn("w:commentRangeEnd"), qn("w:bookmarkStart"), qn("w:bookmarkEnd")}
+
+    def new_run(rpr, text, deleted=False):
+        r = OxmlElement("w:r")
+        if rpr is not None:
+            r.append(copy.deepcopy(rpr))
+        t = OxmlElement("w:delText" if deleted else "w:t")
+        t.set(qn("xml:space"), "preserve")
+        t.text = text
+        r.append(t)
+        return r
+
+    def suggestion(kind, rpr, text):
+        sid[0] += 1
+        el = OxmlElement("w:" + kind)
+        el.set(qn("w:id"), str(sid[0])); el.set(qn("w:author"), "Dub Fit"); el.set(qn("w:date"), stamp)
+        el.append(new_run(rpr, text, deleted=kind == "del"))
+        return el
+
+    by_row = {}
+    for b in blocks:
+        by_row.setdefault(b.get("_row"), []).append(b)
+    changed_rows = long_rows = 0
+    for k, bs in by_row.items():
+        if k is None or k >= len(rows):
+            continue
+        tc = table.rows[rows[k]["_ti"]]._tr.findall(qn("w:tc"))[gcol]
+        ps = tc.findall(qn("w:p"))
+        first = ps[0]
+        anchor = next(first.iter(qn("w:r")), None)
+        old = rows[k]["gujarati"]
+        new = " ".join(" ".join(str(b.get("final_gujarati") or "").split()) for b in bs)
+        if _squash(old) != _squash(new):
+            changed_rows += 1
+            rpr = next(tc.iter(qn("w:rPr")), None)
+            keep_tail = []                         # comment anchors and their reference runs stay
+            for p in ps:
+                for ch in list(p):
+                    if ch.tag in KEEP and ch.tag != qn("w:pPr"):
+                        keep_tail.append(ch)
+                    elif ch.tag == qn("w:r") and ch.find(qn("w:commentReference")) is not None:
+                        keep_tail.append(ch)
+                    if ch.tag != qn("w:pPr"):
+                        p.remove(ch)
+            for p in ps[1:]:
+                tc.remove(p)
+            a, b2 = old.split(), new.split()
+            for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b2, autojunk=False).get_opcodes():
+                if op == "equal":
+                    first.append(new_run(rpr, " ".join(a[i1:i2]) + " "))
+                    continue
+                if i2 > i1:
+                    first.append(suggestion("del", rpr, " ".join(a[i1:i2]) + " "))
+                if j2 > j1:
+                    first.append(suggestion("ins", rpr, " ".join(b2[j1:j2]) + " "))
+            for ch in keep_tail:
+                first.append(ch)
+            anchor = next((r for r in first.iter(qn("w:r")) if r.find(qn("w:t")) is not None), None)
+        still = [b for b in bs if b.get("status") == "still long"]
+        if still and anchor is not None:
+            long_rows += 1
+            worst = max((b["fit_after"] - 1) * 100 for b in still)
+            done = any(b.get("fix") == "shortened" for b in still)
+            try:
+                doc.add_comment(Run(anchor, Paragraph(first, None)), author="Dub Fit", initials="DF",
+                                text=f"⏱ Still about {worst:.0f}% longer than Sadhguru's time"
+                                     f"{' after shortening' if done else ''}: it could not be shortened more "
+                                     f"without changing the meaning, so it is left for you.")
+            except Exception:
+                pass
+    note = doc.paragraphs[0].insert_paragraph_before(
+        f"Dub Fit: {changed_rows} paragraph(s) shortened (shown as suggestions in the ગુજરાતી column: "
+        f"Review → Accept / Reject) · {long_rows} paragraph(s) still long (comment ⏱).  {made}")
+    for r in note.runs:
+        r.font.size = docx_pt(8)
+    doc.save(out_path)
+    return out_path
+
+
+def docx_pt(n):
+    from docx.shared import Pt
+    return Pt(n)
+
+
+def write_dubfit_doc(path, title, made, blocks, notes, stretch=DUBFIT_MAX_STRETCH):
+    """<name>_DubFit.docx: summary, lines for a human, lines that changed, and
+    the final script for voice generation (one row per block)."""
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, Cm, RGBColor
+
+    GU_FONT = "Noto Sans Gujarati"
+    INK, GREY, ACCENT_C = RGBColor(0x1E, 0x1B, 0x4B), RGBColor(0x64, 0x74, 0x8B), RGBColor(0x31, 0x2E, 0x81)
+    RED_FILL, YELLOW_FILL, HEAD_FILL = "FDE2E2", "FEF9C3", "E0E7FF"
+
+    def shade(cell, fill):
+        tcPr = cell._tc.get_or_add_tcPr()
+        sh = OxmlElement("w:shd")
+        sh.set(qn("w:val"), "clear"); sh.set(qn("w:color"), "auto"); sh.set(qn("w:fill"), fill)
+        tcPr.append(sh)
+
+    def run(par, text, name="Arial", size=9.5, color=INK, bold=False, italic=False):
+        r = par.add_run(text)
+        r.font.name, r.font.size, r.font.bold, r.font.italic = name, Pt(size), bold, italic
+        r.font.color.rgb = color
+        rpr = r._element.get_or_add_rPr()
+        rf = rpr.find(qn("w:rFonts"))
+        if rf is None:
+            rf = OxmlElement("w:rFonts"); rpr.append(rf)
+        for k in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            rf.set(qn(k), name)
+        return r
+
+    def cell_text(cell, text, gu=False, size=None, color=INK, bold=False):
+        p = cell.paragraphs[0]
+        for i, line in enumerate(str(text or "").split("\n")):
+            if i:
+                p = cell.add_paragraph()
+            run(p, line, GU_FONT if gu else "Arial", size or (10.5 if gu else 9), color, bold)
+
+    def table(headers, widths):
+        t = doc.add_table(rows=1, cols=len(headers))
+        t.style = "Table Grid"
+        for c, h, w in zip(t.rows[0].cells, headers, widths):
+            c.width = w
+            shade(c, HEAD_FILL)
+            cell_text(c, h, size=9, bold=True)
+        trPr = t.rows[0]._tr.get_or_add_trPr()
+        rh = OxmlElement("w:tblHeader"); rh.set(qn("w:val"), "true"); trPr.append(rh)
+        return t
+
+    def add_row(t, values, widths, gu_cols=(), fill=None):
+        cells = t.add_row().cells
+        for i, (c, v, w) in enumerate(zip(cells, values, widths)):
+            c.width = w
+            cell_text(c, v, gu=i in gu_cols)
+            if fill:
+                shade(c, fill)
+
+    def seg_name(b):
+        a, z = b["_range"]
+        return f"S{a}" if a == z else f"S{a}–S{z}"
+
+    doc = Document()
+    sec = doc.sections[0]
+    sec.orientation = WD_ORIENT.LANDSCAPE
+    sec.page_width, sec.page_height = Cm(29.7), Cm(21.0)
+    for side in ("left_margin", "right_margin"):
+        setattr(sec, side, Cm(1.4))
+    sec.top_margin = sec.bottom_margin = Cm(1.3)
+
+    run(doc.add_paragraph(), f"{title}  ·  Dub Fit (Gujarati fitted to Sadhguru's timing)", size=17, color=ACCENT_C, bold=True)
+    run(doc.add_paragraph(), made, size=8.5, color=GREY)
+    run(doc.add_paragraph(),
+        "Fit = Gujarati syllables ÷ syllable budget (usable time × voice speed × how fast Sadhguru speaks "
+        "there). Counted by the pipeline's code, not the model. Below 0.75 too short · up to 1.00 fits · "
+        f"up to {1 + stretch:.2f} fits with a speed-up · up to {DUBFIT_FAST_MAX:.2f} with [fast] · above that too long. "
+        "A '...' at a real pause costs no time.", size=8.5, color=GREY)
+
+    need = [b for b in blocks if b["reasons"]]
+    mark = {id(b): f"⚠ #{i}" for i, b in enumerate(need, 1)}
+    RED = RGBColor(0xB9, 0x1C, 0x1C)
+
+    # Needs human review — first, so nobody misses it
+    p = doc.add_paragraph()
+    if need:
+        run(p, f"⚠  {len(need)} line(s) need a human.", size=13, color=RED, bold=True)
+        run(p, "  Each is listed here with the reason, and marked ⚠ #n (red row) in the tables below "
+               "and in the 'Check' column of the final script.", size=9.5, color=RED)
+    else:
+        run(p, "✓  No line needs a human: every block fits and kept its meaning.", size=13,
+            color=RGBColor(0x16, 0x65, 0x34), bold=True)
+    for b in need:
+        p = doc.add_paragraph()
+        run(p, f"{mark[id(b)]}   {seg_name(b)}  ({_clock(b['start'])}, {b['speaker_gu']}):  ", color=RED, bold=True)
+        run(p, "; ".join(b["reasons"]))
+        q = doc.add_paragraph()
+        run(q, "      now:  ", color=GREY)
+        run(q, str(b.get("final_gujarati") or ""), GU_FONT, 10.5)
+        for o in (b.get("options") or [])[:2]:
+            if str(o).strip():
+                q = doc.add_paragraph()
+                run(q, "      option:  ", color=GREY)
+                run(q, str(o), GU_FONT, 10.5)
+
+    # Part D: summary
+    run(doc.add_paragraph(), "Summary", size=13, color=ACCENT_C, bold=True)
+    st = {}
+    for b in blocks:
+        st[b["status"]] = st.get(b["status"], 0) + 1
+    fixes = {}
+    for b in blocks:
+        f = str(b.get("fix") or "?").lower()
+        fixes[f] = fixes.get(f, 0) + 1
+    p = doc.add_paragraph()
+    run(p, f"{len(blocks)} blocks  ·  " + "  ·  ".join(f"{v} {k}" for k, v in st.items()) +
+        f"  ·  {sum(b['changed'] for b in blocks)} changed  ·  {len(need)} need a human", size=10, bold=True)
+    run(doc.add_paragraph(), "Model's fixes: " + ", ".join(f"{k} {v}" for k, v in sorted(fixes.items())), size=9, color=GREY)
+    for n in notes:
+        run(doc.add_paragraph(), "⚠ " + n, size=9, color=RGBColor(0xB9, 0x1C, 0x1C))
+
+    # Part A: lines that needed attention
+    att = [b for b in blocks if b["changed"] or b["reasons"] or b["status"] != "fits"]
+    run(doc.add_paragraph(), f"Lines that needed attention ({len(att)})", size=13, color=ACCENT_C, bold=True)
+    wA = (Cm(2.6), Cm(5.6), Cm(5.4), Cm(5.4), Cm(2.6), Cm(5.3))
+    tA = table(("Block", "English", "Team Gujarati", "Final Gujarati", "Fit", "What changed · meaning"), wA)
+    for b in att:
+        fit = f"{b['fit_before']:.2f} → {b['fit_after']:.2f}\n{b['status']}"
+        if b["speed_up"]:
+            fit += f"\nspeed-up {b['speed_up']}%"
+        add_row(tA, ((mark[id(b)] + "\n" if id(b) in mark else "") +
+                     f"{seg_name(b)}\n{_clock(b['start'])}\n{b['speaker_gu']}\n{b['usable']:.2f} s",
+                     b["english"], b.get("team_gujarati"), b.get("final_gujarati"), fit,
+                     f"{b.get('fix') or ''}: {b.get('what_changed') or '—'}\nMeaning: {b.get('meaning') or 'same'}"),
+                wA, gu_cols=(2, 3), fill=RED_FILL if b["reasons"] else (YELLOW_FILL if b["changed"] else None))
+
+    # Part C: final script for voice generation
+    doc.add_page_break()
+    run(doc.add_paragraph(), "Final script for voice generation", size=13, color=ACCENT_C, bold=True)
+    wC = (Cm(2.3), Cm(2.3), Cm(1.5), Cm(1.6), Cm(1.3), Cm(1.9), Cm(16.0))
+    tC = table(("Block · time", "Speaker", "Max s", "Speed-up", "Fit", "Check", "Final Gujarati"), wC)
+    for b in blocks:
+        add_row(tC, (f"{seg_name(b)}\n{_clock(b['start'])}", b["speaker_gu"], f"{b['usable']:.2f}",
+                     f"{b['speed_up']}%" if b["speed_up"] else "—", f"{b['fit_after']:.2f}",
+                     mark.get(id(b), "OK"), b.get("final_gujarati")),
+                wC, gu_cols=(1, 6), fill=RED_FILL if b["reasons"] else None)
+    doc.save(path)
+    return path
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -2229,7 +3502,11 @@ def run_gui():
     saved_gw = _load_settings().get("gateway", GATEWAY_CHOICE)
     gw_var = tk.StringVar(value=saved_gw if saved_gw in GATEWAYS else GATEWAY_CHOICE)
     reuse_var = tk.BooleanVar(value=True)
-    sheet_var = tk.BooleanVar(value=bool(_load_settings().get("make_sheet", True)))
+    if not _load_settings().get("v17_defaults"):     # v1.7: V2 prompts become everyone's default once
+        _save_settings(prompts="v2", v17_defaults=True)
+    _saved_prompts = _load_settings().get("prompts", PROMPT_SET)
+    prompts_key = tk.StringVar(value=_saved_prompts if _saved_prompts in PROMPT_SETS else PROMPT_SET)
+    sheet_var = tk.BooleanVar(value=True)          # the proofreading doc is always made
     thr_var = tk.DoubleVar(value=TR_THR_DB)
     hys_var = tk.DoubleVar(value=TR_HYS_DB)
     min_var = tk.IntVar(value=TR_MIN_MS)
@@ -2403,54 +3680,145 @@ def run_gui():
                   "Ctrl+Z = undo  ·  Ctrl+Y = redo").pack(fill="x")
     artists = {"play": None}
 
-    # ── Options + Run + log ──────────────────────────────────────────────────
-    opts = tk.Frame(root, padx=10, pady=4)
-    opts.pack(fill="x")
-    tk.Label(opts, text="Gemini access:").pack(side="left")
-    mode_box = ttk.Combobox(opts, textvariable=mode_var, state="readonly", width=12,
+    # ── Main row: quality + Run (everything else is under ⚙ Advanced) ────────
+    BEST_MODEL, CHEAP_MODEL = "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.7-flash"
+    runrow = tk.Frame(root, padx=10)
+    runrow.pack(fill="x", pady=(6, 2))
+    tk.Label(runrow, text="Quality:", font=("Segoe UI", 10, "bold")).pack(side="left")
+    quality_var = tk.StringVar()
+
+    def _sync_quality(*_):
+        m = model_id_from_choice(model_var.get())
+        quality_var.set("best" if m == BEST_MODEL else "cheap" if m == CHEAP_MODEL else "none")
+    model_var.trace_add("write", _sync_quality)
+
+    def _quality_chosen():
+        m = BEST_MODEL if quality_var.get() == "best" else CHEAP_MODEL
+        model_var.set(model_choice_label(m))
+        _save_settings(model=m)
+    tk.Radiobutton(runrow, text="Best (Gemini 3.1 Pro)", variable=quality_var, value="best",
+                   tristatevalue="other", command=_quality_chosen).pack(side="left", padx=(6, 0))
+    tk.Radiobutton(runrow, text="Save credits (Gemini 3.7 Flash, about ¼ the cost)", variable=quality_var,
+                   value="cheap", tristatevalue="other", command=_quality_chosen).pack(side="left", padx=(6, 0))
+    run_btn = tk.Button(runrow, text="▶  Run Pipeline", bg=ACCENT, fg="white",
+                        font=("Segoe UI", 11, "bold"), padx=16)
+    run_btn.pack(side="left", padx=(18, 0))
+    dub_btn = tk.Button(runrow, text="📋  Gujarati for ElevenLabs…", bg="#dcfce7", fg="#166534")
+    dub_btn.pack(side="left", padx=(18, 0))
+    adv_btn = tk.Button(runrow, text="⚙ Advanced ▸")
+    adv_btn.pack(side="right")
+
+    # ── Dub Fit (only for scripts that are too long for Sadhguru's timing) ──
+    _ds = _load_settings()
+    dfdir_var = tk.StringVar(value=_ds.get("dubfit_dir", ""))
+    dfdoc_var = tk.StringVar()
+    voice_var = tk.StringVar(value=_ds.get("dubfit_voice", ""))
+    tts_var = tk.StringVar(value=_ds.get("tts_model", TTS_MODELS[0]))
+    sps_var = tk.StringVar()
+    all_voices = []
+    dfbox = tk.LabelFrame(root, text="✂ Dub Fit: shorten Gujarati lines that are longer than Sadhguru's time",
+                          padx=8, pady=3)
+    dfbox.pack(fill="x", padx=10, pady=(4, 4))
+    dfr1 = tk.Frame(dfbox)
+    dfr1.pack(fill="x")
+    tk.Label(dfr1, text="Folder:").pack(side="left")
+    tk.Entry(dfr1, textvariable=dfdir_var, width=34).pack(side="left", padx=4)
+    dfbrowse_btn = tk.Button(dfr1, text="Browse…")
+    dfbrowse_btn.pack(side="left")
+    tk.Label(dfr1, text="Doc:").pack(side="left", padx=(10, 0))
+    dfdoc_box = ttk.Combobox(dfr1, textvariable=dfdoc_var, state="readonly", width=36)
+    dfdoc_box.pack(side="left", padx=4)
+    dfrun_btn = tk.Button(dfr1, text="▶  Run Dub Fit", bg=ACCENT, fg="white",
+                          font=("Segoe UI", 9, "bold"), padx=8)
+    dfrun_btn.pack(side="left", padx=(10, 0))
+    dfr2 = tk.Frame(dfbox)
+    dfr2.pack(fill="x", pady=(3, 0))
+    voice2_var = tk.StringVar(value=_ds.get("dubfit_voice2", ""))
+    _saved_voices = [voice_label(*v) for v in _ds.get("voices", [])]
+    # Type part of a name to search all voices of the account, then pick it with ▾ or the Down key.
+    tk.Label(dfr2, text="Sadhguru's voice:").pack(side="left")
+    voice_box = ttk.Combobox(dfr2, textvariable=voice_var, width=34, values=_saved_voices)
+    voice_box.pack(side="left", padx=4)
+    voice_lbl = tk.Label(dfr2, text="", fg="#64748b", width=24, anchor="w")
+    voice_lbl.pack(side="left")
+    tk.Label(dfr2, text="Other speaker's voice:").pack(side="left", padx=(8, 0))
+    voice2_box = ttk.Combobox(dfr2, textvariable=voice2_var, width=30, values=_saved_voices)
+    voice2_box.pack(side="left", padx=4)
+    voice2_lbl = tk.Label(dfr2, text="", fg="#64748b", width=22, anchor="w")
+    voice2_lbl.pack(side="left")
+    voices_btn = tk.Button(dfr2, text="↻", width=2)
+    voices_btn.pack(side="right")
+
+    # ── ⚙ Advanced (hidden until clicked) ───────────────────────────────────
+    adv = tk.LabelFrame(root, text="⚙ Advanced (the normal settings are already right; change only if you know why)",
+                        padx=8, pady=3, fg="#475569")
+    a1 = tk.Frame(adv)
+    a1.pack(fill="x")
+    tk.Label(a1, text="Gemini access:").pack(side="left")
+    mode_box = ttk.Combobox(a1, textvariable=mode_var, state="readonly", width=12,
                             values=["OPENROUTER", "JSON", "API"])
     mode_box.pack(side="left", padx=4)
     mode_box.bind("<<ComboboxSelected>>",
                   lambda e: model_var.set(model_choice_label(DEFAULT_MODEL[mode_var.get()])))
-    tk.Checkbutton(opts, text="Proofing step", variable=proof_var).pack(side="left", padx=8)
-    tk.Label(opts, text="Gemini thinking:").pack(side="left", padx=(8, 0))
-    ttk.Combobox(opts, textvariable=think_var, state="readonly", width=6,
-                 values=THINKING_CHOICES).pack(side="left", padx=4)
-    tk.Checkbutton(opts, text="Reuse finished parts", variable=reuse_var).pack(side="left", padx=8)
-    tk.Checkbutton(opts, text="Keep intermediate files", variable=keep_var).pack(side="left")
+    tk.Label(a1, text="Prompts:").pack(side="left", padx=(8, 0))
+    prompts_box = ttk.Combobox(a1, state="readonly", width=24,
+                               values=[v["label"] for v in PROMPT_SETS.values()])
+    prompts_box.set(PROMPT_SETS[prompts_key.get()]["label"])
+    prompts_box.pack(side="left", padx=4)
 
-    # ── Gateway choice (remembered between runs) ─────────────────────────────
-    gwrow = tk.Frame(root, padx=10)
-    gwrow.pack(fill="x", pady=(2, 0))
-    tk.Label(gwrow, text="Gateway:").pack(side="left")
-    for key in GATEWAYS:
-        tk.Radiobutton(gwrow, text=GATEWAY_LABELS[key], value=key, variable=gw_var,
-                       command=lambda: _save_settings(gateway=gw_var.get())).pack(side="left", padx=6)
-    gwtest_btn = tk.Button(gwrow, text="Test gateways")
-    gwtest_btn.pack(side="left", padx=6)
-    tk.Label(gwrow, text="Model:").pack(side="left", padx=(18, 0))
+    def _prompts_chosen(_e=None):
+        for k, v in PROMPT_SETS.items():
+            if v["label"] == prompts_box.get():
+                prompts_key.set(k)
+                _save_settings(prompts=k)
+    prompts_box.bind("<<ComboboxSelected>>", _prompts_chosen)
+    tk.Label(a1, text="Gemini thinking:").pack(side="left", padx=(8, 0))
+    ttk.Combobox(a1, textvariable=think_var, state="readonly", width=6,
+                 values=THINKING_CHOICES).pack(side="left", padx=4)
+    tk.Checkbutton(a1, text="Proofing step", variable=proof_var).pack(side="left", padx=6)
+    tk.Checkbutton(a1, text="Reuse finished parts", variable=reuse_var).pack(side="left", padx=6)
+    tk.Checkbutton(a1, text="Keep intermediate files", variable=keep_var).pack(side="left")
+    a2 = tk.Frame(adv)
+    a2.pack(fill="x", pady=(3, 0))
+    tk.Label(a2, text="Model:").pack(side="left")
     # Editable: pick from the list, or type any model id the gateway knows.
-    model_box = ttk.Combobox(gwrow, textvariable=model_var, width=62,
+    model_box = ttk.Combobox(a2, textvariable=model_var, width=58,
                              values=[model_choice_label(m) for m, _ in GATEWAY_MODEL_CHOICES])
     model_box.pack(side="left", padx=(4, 0))
     model_box.bind("<<ComboboxSelected>>",
                    lambda e: _save_settings(model=model_id_from_choice(model_var.get())))
-    models_btn = tk.Button(gwrow, text="↻", width=2)
-    models_btn.pack(side="left", padx=(2, 4))
-
-    runrow = tk.Frame(root, padx=10)
-    runrow.pack(fill="x", pady=6)
-    run_btn = tk.Button(runrow, text="▶  Run Pipeline", bg=ACCENT, fg="white",
-                        font=("Segoe UI", 10, "bold"), padx=12)
-    run_btn.pack(side="left")
-    tk.Checkbutton(runrow, text="Make proofreading doc (.docx for Google Docs)",
-                   variable=sheet_var,
-                   command=lambda: _save_settings(make_sheet=sheet_var.get())).pack(side="left", padx=12)
-    sheet_btn = tk.Button(runrow, text="Make proofreading doc for an earlier run…")
+    models_btn = tk.Button(a2, text="↻", width=2)
+    models_btn.pack(side="left", padx=(2, 8))
+    gwtest_btn = tk.Button(a2, text="Test gateway")
+    gwtest_btn.pack(side="left", padx=4)
+    sheet_btn = tk.Button(a2, text="Make proofreading doc for an earlier run…")
     sheet_btn.pack(side="left", padx=4)
-    dub_btn = tk.Button(runrow, text="📋  Gujarati for ElevenLabs (from proofread doc)…",
-                        bg="#dcfce7", fg="#166534")
-    dub_btn.pack(side="left", padx=(12, 0))
+    a3 = tk.Frame(adv)
+    a3.pack(fill="x", pady=(3, 0))
+    tk.Label(a3, text="Dub Fit prompt:").pack(side="left")
+    dfprompt_var = tk.StringVar(value=DUBFIT_PROMPTS.get(_ds.get("dubfit_prompt", "v2"), DUBFIT_PROMPTS["v2"])[1])
+    dfprompt_box = ttk.Combobox(a3, textvariable=dfprompt_var, state="readonly", width=26,
+                                values=[v[1] for v in DUBFIT_PROMPTS.values()])
+    dfprompt_box.pack(side="left", padx=4)
+    tk.Label(a3, text="Voice model:").pack(side="left", padx=(10, 0))
+    tts_box = ttk.Combobox(a3, textvariable=tts_var, state="readonly", width=15, values=TTS_MODELS)
+    tts_box.pack(side="left", padx=4)
+    tk.Label(a3, text="Voice speed:").pack(side="left", padx=(10, 0))
+    tk.Entry(a3, textvariable=sps_var, width=6).pack(side="left", padx=2)
+    tk.Label(a3, text="syllables/sec (measured once per voice, by itself)").pack(side="left")
+    measure_btn = tk.Button(a3, text="Measure again")
+    measure_btn.pack(side="left", padx=6)
+
+    def toggle_advanced():
+        if adv.winfo_ismapped():
+            adv.pack_forget()
+            adv_btn.config(text="⚙ Advanced ▸")
+        else:
+            adv.pack(fill="x", padx=10, pady=(0, 4), before=log_box)
+            adv_btn.config(text="⚙ Advanced ▾")
+    adv_btn.config(command=toggle_advanced)
+    _sync_quality()
+
     log_box = scrolledtext.ScrolledText(root, height=10, font=("Consolas", 9))
     log_box.pack(fill="both", expand=False, padx=10, pady=(0, 10))
 
@@ -2849,10 +4217,11 @@ def run_gui():
                 update_undo_buttons()
                 show_count()
                 draw()
-                if regions_warning(st["regions"], dur):
-                    log("⚠ Few regions with the current threshold — background noise is "
-                        "probably hiding the pauses. Click 'Suggest' or raise the "
-                        "threshold and Re-Apply.")
+                rs = st["regions"]
+                if regions_warning(rs, dur) or not rs or max(b - a for a, b in rs) > SUGGEST_MAX_REGION_SEC:
+                    log("The speech pieces were too long with the normal setting (background noise "
+                        "hides the pauses), so Suggest was used automatically.")
+                    suggest()
             root.after(0, done)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2868,7 +4237,7 @@ def run_gui():
         warn = regions_warning(st["regions"], st["dur"])
         if warn and not messagebox.askyesno("Few regions", warn + "\n\nRun anyway?"):
             return
-        problems = check_setup(mode_var.get(), proof_var.get(), gw_var.get())
+        problems = check_setup(mode_var.get(), proof_var.get(), gw_var.get(), prompts_key.get())
         if problems:
             messagebox.showerror("Setup", "Fix these first:\n\n• " + "\n• ".join(problems))
             return
@@ -2884,7 +4253,7 @@ def run_gui():
         _save_settings(model=model_id_from_choice(model_var.get()))
         args = dict(mode=mode_var.get(), model=model_id_from_choice(model_var.get()),
                     thinking=think_var.get(), reuse=reuse_var.get(),
-                    gateway=gw_var.get(), make_sheet=sheet_var.get(),
+                    gateway=gw_var.get(), make_sheet=sheet_var.get(), prompts=prompts_key.get(),
                     out_dir=out_var.get().strip() or None,
                     keep_intermediate=keep_var.get(), proofing=proof_var.get(),
                     audio_path=st["audio"], regions=sorted(st["regions"]),
@@ -2935,19 +4304,23 @@ def run_gui():
         if not path:
             return
         try:
-            out, text, skipped = dubbing_text_from_doc(path)
+            out, text, skipped, others = dubbing_text_from_doc(path)
         except Exception as e:
             messagebox.showerror("Gujarati for ElevenLabs", str(e))
             return
         root.clipboard_clear()
         root.clipboard_append(text)
         n = text.count("\n\n") + 1
-        left = f" ({skipped} audience line(s) left out)" if skipped else ""
-        log(f"\nGujarati for ElevenLabs: {n} Sadhguru paragraph(s){left}, {len(text)} characters → {out}\n"
-            f"  Also copied to the clipboard — paste it into ElevenLabs with Ctrl+V.")
+        log(f"\nGujarati for ElevenLabs: Sadhguru, {n} paragraph(s) → {out}\n"
+            f"  Copied to the clipboard — paste it into ElevenLabs with Sadhguru's voice (Ctrl+V).")
+        extra = ""
+        for op, sp, k in others:
+            log(f"  {sp}: {k} line(s) → {op}  (paste with that speaker's voice)")
+            extra += f"\n• {sp} ({k} lines):\n   {op}"
         messagebox.showinfo("Gujarati for ElevenLabs",
-                            f"{n} Sadhguru paragraphs copied to the clipboard{left} — "
-                            f"paste into ElevenLabs with Ctrl+V.\n\nAlso saved as:\n{out}")
+                            f"Sadhguru's {n} paragraphs are copied to the clipboard: paste them into "
+                            f"ElevenLabs with Sadhguru's voice (Ctrl+V).\nSaved as:\n   {out}" +
+                            (f"\n\nThe other speaker(s) have their own file, for their voice:{extra}" if extra else ""))
 
     def on_close():
         if st["busy"] and not messagebox.askyesno("Running", "The pipeline is still running. Quit anyway?"):
@@ -2960,12 +4333,262 @@ def run_gui():
     reapply_btn.config(command=reapply)
     suggest_btn.config(command=suggest)
     run_btn.config(command=run)
+
+    # ── Dub Fit actions ──────────────────────────────────────────────────────
+    df = {"pairs": {}}
+
+    def df_scan(folder=None, quiet=False):
+        folder = folder or dfdir_var.get().strip()
+        df["pairs"] = {}
+        if folder and os.path.isdir(folder):
+            for d, _t in dubfit_pairs(folder):
+                df["pairs"][os.path.basename(d)] = d
+        names = list(df["pairs"])
+        dfdoc_box.config(values=names)
+        dfdoc_var.set(names[0] if names else "")
+        if folder and not names and not quiet:
+            log(f"Dub Fit: no proofreading .docx with its <name>_transcript.json in {folder}")
+
+    def df_browse():
+        d = filedialog.askdirectory(
+            title="Folder with <name>_transcript.json and the Gujarati proofreading .docx",
+            initialdir=dfdir_var.get().strip() or out_var.get().strip() or None)
+        if d:
+            dfdir_var.set(d)
+            _save_settings(dubfit_dir=d)
+            df_scan(d)
+
+    def _voice_name():
+        return voice_var.get().split("  ·  ")[0].split("  [")[0].strip()
+
+    known = {}                        # label -> True for every voice seen (loaded or found by search)
+    for v in voice_box.cget("values") or []:
+        known[v] = True
+
+    def speed_of(label):
+        sp = (_load_settings().get("voice_speeds") or {}).get(
+            voice_speed_key(voice_id_from_label(label), tts_var.get())) if label else None
+        return sp["sps"] if sp else None
+
+    def name_of(label):
+        return label.split("  ·  ")[0].split("  [")[0].strip()
+
+    def show_speed(_e=None):
+        for var, lbl, opt in ((voice_var, voice_lbl, False), (voice2_var, voice2_lbl, True)):
+            lab = var.get()
+            if lab in known:
+                sp = speed_of(lab)
+                lbl.config(text=f"✓ speed {sp:.2f} syllables/sec" if sp else "✓ speed measured on first run")
+            elif not lab:
+                lbl.config(text="(empty = same voice)" if opt else "")
+        sp = speed_of(voice_var.get())
+        sps_var.set(f"{sp:.2f}" if sp else "")
+        _save_settings(dubfit_voice=voice_var.get() if voice_var.get() in known else "",
+                       dubfit_voice2=voice2_var.get() if voice2_var.get() in known else "",
+                       tts_model=tts_var.get())
+
+    def save_speed(sps, how, label=None):
+        label = label or voice_var.get()
+        vid = voice_id_from_label(label)
+        if not vid:
+            return
+        allsp = _load_settings().get("voice_speeds") or {}
+        allsp[voice_speed_key(vid, tts_var.get())] = {
+            "name": name_of(label), "sps": round(sps, 3), "how": how, "date": time.strftime("%Y-%m-%d")}
+        _save_settings(voice_speeds=allsp)
+        show_speed()
+
+    def refresh_voices():
+        voices_btn.config(state="disabled")
+
+        def work():
+            try:
+                vs = list_voices()
+                _save_settings(voices=[list(v) for v in vs])
+                labs = [voice_label(*v) for v in vs]
+
+                def done():
+                    for l in labs:
+                        known[l] = True
+                    voice_box.config(values=labs)
+                    voice2_box.config(values=labs)
+                root.after(0, done)
+                log(f"Voices: {len(vs)} in your ElevenLabs account (Gujarati ones first).")
+            except Exception as e:
+                log(f"Voices could not be loaded: {e}")
+            root.after(0, lambda: voices_btn.config(state="normal"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def make_search(box, var, lbl):
+        timer = {"id": None, "q": ""}
+
+        def local(q):
+            import difflib
+            words = q.lower().split()
+            hits = [v for v in known if all(w in name_of(v).lower() for w in words)]
+            if not hits and words:                       # misspelt ("vinayk"): close names
+                names = {name_of(v).lower(): v for v in known}
+                close = set()
+                for w in words:
+                    for n in names:
+                        if any(difflib.SequenceMatcher(None, w, t).ratio() >= 0.8 for t in n.split()):
+                            close.add(names[n])
+                hits = sorted(close, key=lambda v: -sum(
+                    max((difflib.SequenceMatcher(None, w, t).ratio() for t in name_of(v).lower().split()), default=0)
+                    for w in words))
+            return hits
+
+        def ask_elevenlabs(q):
+            import difflib
+            try:
+                found = [voice_label(*v) for v in search_voices(q)]
+                if not found:                            # misspelt: search again with the closest known words
+                    vocab = {t for v in list(known) for t in name_of(v).lower().split() if len(t) >= 3}
+                    fixed = [(difflib.get_close_matches(w, vocab, 1, 0.75) or [w])[0] for w in q.lower().split()]
+                    if fixed != q.lower().split():
+                        found = [voice_label(*v) for v in search_voices(" ".join(fixed))]
+            except Exception:
+                found = []
+
+            def done():
+                if var.get().strip() != q:
+                    return                               # the user typed on
+                for l in found:
+                    known[l] = True
+                hits = list(dict.fromkeys(found + local(q)))
+                box.config(values=hits or ["(no voice found)"])
+                lbl.config(text=f"{len(hits)} found · press ↓ to pick" if hits else "no voice found")
+            root.after(0, done)
+
+        def on_key(e):
+            if e.keysym in ("Down", "Up", "Escape", "Tab"):
+                return
+            if e.keysym == "Return":
+                pick(box, var)
+                return
+            q = var.get().strip()
+            if timer["id"]:
+                root.after_cancel(timer["id"])
+            if not q:
+                box.config(values=list(known))
+                show_speed()
+                return
+            hits = local(q)
+            box.config(values=hits)
+            lbl.config(text=f"{len(hits)} found · searching all…")
+            if len(q) >= 3:
+                timer["id"] = root.after(500, lambda: threading.Thread(
+                    target=ask_elevenlabs, args=(q,), daemon=True).start())
+        box.bind("<KeyRelease>", on_key)
+        box.bind("<<ComboboxSelected>>", lambda e: (box.config(values=list(known)), show_speed()))
+        box.bind("<FocusOut>", lambda e: pick(box, var, only_if_one=True))
+
+    def pick(box, var, only_if_one=False):
+        """Typed text that is not a full voice name becomes the best match
+        (when leaving the box: only if exactly one voice matches)."""
+        t = var.get().strip()
+        if not t or t in known:
+            show_speed()
+            return
+        vals = [v for v in (box.cget("values") or []) if v in known]
+        if only_if_one and len(vals) != 1:
+            return
+        if vals:
+            var.set(vals[0])
+            box.config(values=list(known))
+        show_speed()
+
+    make_search(voice_box, voice_var, voice_lbl)
+    make_search(voice2_box, voice2_var, voice2_lbl)
+
+    def measure():
+        if voice_var.get() not in known:
+            messagebox.showinfo("Measure", "Choose Sadhguru's voice first.")
+            return
+        label, model_t = voice_var.get(), tts_var.get()
+        measure_btn.config(state="disabled")
+
+        def work():
+            log(f"\n=== Measuring the speed of {name_of(label)} ({model_t}): about 300 characters of ElevenLabs credit ===")
+            try:
+                sps = measure_voice_speed(voice_id_from_label(label), model_t, log)
+                root.after(0, lambda: save_speed(sps, "measured", label))
+                log(f"  {name_of(label)}: {sps:.2f} syllables/sec (saved for this voice)")
+            except Exception as e:
+                log(f"  Measuring failed: {e}")
+            root.after(0, lambda: measure_btn.config(state="normal"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def run_dubfit():
+        path = df["pairs"].get(dfdoc_var.get())
+        if not path:
+            messagebox.showinfo("Dub Fit", "Choose a folder that has <name>_transcript.json and the "
+                                           "Gujarati proofreading .docx, then pick the document.")
+            return
+        pick(voice_box, voice_var)
+        pick(voice2_box, voice2_var)
+        if voice_var.get() not in known:
+            messagebox.showinfo("Dub Fit", "Choose Sadhguru's voice: type part of its name (e.g. guj) "
+                                           "and pick it from the list.")
+            return
+        if voice2_var.get().strip() and voice2_var.get() not in known:
+            messagebox.showinfo("Dub Fit", "Pick the other speaker's voice from its list (press ↓), "
+                                           "or leave that box empty to use Sadhguru's voice.")
+            return
+        lab1 = voice_var.get()
+        lab2 = voice2_var.get() if voice2_var.get() in known and voice2_var.get() != lab1 else ""
+        try:                                   # a speed typed in ⚙ Advanced wins for Sadhguru's voice
+            typed = float(sps_var.get().strip())
+            if abs((speed_of(lab1) or 0) - typed) > 0.005:
+                save_speed(typed, "typed", lab1)
+        except ValueError:
+            pass
+        pver = next((k for k, v in DUBFIT_PROMPTS.items() if v[1] == dfprompt_var.get()), "v2")
+        _save_settings(dubfit_prompt=pver)
+        if not find_prompt_file(DUBFIT_PROMPTS[pver][0]):
+            messagebox.showerror("Dub Fit", f"{DUBFIT_PROMPTS[pver][0]}.txt is not in the pipeline folder.")
+            return
+        problems = [p for p in check_setup(mode_var.get(), False)
+                    if "ELEVENLABS" not in p and "librosa" not in p]
+        if problems:
+            messagebox.showerror("Setup", "Fix these first:\n\n• " + "\n• ".join(problems))
+            return
+        set_busy(True)
+        dfrun_btn.config(state="disabled")
+        model, thinking, tts_m = model_id_from_choice(model_var.get()), think_var.get(), tts_var.get()
+        voice_desc = name_of(lab1) + (f" + {name_of(lab2)} (other speaker)" if lab2 else "") + f" ({tts_m})"
+
+        def worker():
+            log(f"\n=== Dub Fit: {os.path.basename(path)} ===")
+            try:
+                speeds = []
+                for lab in [lab1] + ([lab2] if lab2 else []):
+                    sp = speed_of(lab)
+                    if not sp:
+                        log(f"  First time with {name_of(lab)}: measuring how fast it speaks (once, about 300 characters)…")
+                        sp = measure_voice_speed(voice_id_from_label(lab), tts_m, log)
+                        root.after(0, lambda v=sp, l=lab: save_speed(v, "measured", l))
+                    speeds.append(sp)
+                run_dub_fit(path, speeds[0], sps_other=speeds[1] if lab2 else None, model=model,
+                            voice_desc=voice_desc, log=log, thinking=thinking, prompt_ver=pver)
+            except Exception as e:
+                log(f"ERROR: {e}")
+            root.after(0, lambda: (set_busy(False), dfrun_btn.config(state="normal")))
+        threading.Thread(target=worker, daemon=True).start()
+
+    dfbrowse_btn.config(command=df_browse)
+    voices_btn.config(command=refresh_voices)
+    measure_btn.config(command=measure)
+    dfrun_btn.config(command=run_dubfit)
+    tts_box.bind("<<ComboboxSelected>>", show_speed)
+    df_scan(quiet=True)
+    show_speed()
     sheet_btn.config(command=sheet_for_earlier)
     dub_btn.config(command=dubbing_text)
 
     def gateway_check():
         gwtest_btn.config(state="disabled")
-        log("\n=== Test gateways (send this text to whoever helps you; no keys are shown) ===")
+        log("\n=== Test gateway (send this text to whoever helps you; no keys are shown) ===")
 
         def work():
             try:
@@ -2974,7 +4597,7 @@ def run_gui():
                                        f"{'works' if v else 'NOT working'}" for k, v in res.items())
                 log("Result: " + summary)
                 root.after(0, lambda: messagebox.showinfo(
-                    "Test gateways", summary + "\n\nDetails (and the reason if one fails) are in the log."))
+                    "Test gateway", summary + "\n\nDetails (and the reason if one fails) are in the log."))
             except Exception as e:
                 log(f"Test failed: {e}")
             finally:
@@ -3032,8 +4655,10 @@ def main():
         return
     ap = argparse.ArgumentParser(description="English audio/video → final Gujarati dubbing script")
     ap.add_argument("inputs", nargs="*", help="audio or video file(s)")
+    ap.add_argument("--prompts", choices=list(PROMPT_SETS), default=PROMPT_SET,
+                    help="v1 = 4 prompt layers (default); v2 = the 3 prompts in 'Prompt V2' (no Step 3)")
     ap.add_argument("--test-gateway", action="store_true",
-                    help="check the Public and Office gateways from this PC and say what is wrong")
+                    help="check the gateway from this PC and say what is wrong")
     ap.add_argument("--threshold", type=float, default=TR_THR_DB, help="dBFS (default -42)")
     ap.add_argument("--hysteresis", type=float, default=TR_HYS_DB, help="dB (default 10)")
     ap.add_argument("--min-silence", type=int, default=TR_MIN_MS, help="ms (default 500)")
@@ -3046,10 +4671,10 @@ def main():
     ap.add_argument("--no-reuse", action="store_true",
                     help="redo everything instead of reusing the saved transcription and finished parts")
     ap.add_argument("--thinking", choices=THINKING_CHOICES, default=THINKING_MODE,
-                    help="Gemini thinking on the gateway: auto (default), low, full")
+                    help="Gemini thinking on the gateway: auto (default), low, full, "
+                         "high (thinks more, ~1.5x cost)")
     ap.add_argument("--gateway", choices=list(GATEWAYS), default=GATEWAY_CHOICE,
-                    help="public = offeringschat.isha.in (default); office = 172.18.1.17:14005 "
-                         "(office network / VPN only)")
+                    help=argparse.SUPPRESS)   # only "public" now (office gateway closed)
     ap.add_argument("--no-doc", "--no-sheet", dest="no_sheet", action="store_true",
                     help="don't make the <name>_Proofreading.docx document")
     ap.add_argument("--doc-only", "--sheet-only", dest="sheet_only", action="store_true",
@@ -3060,7 +4685,46 @@ def main():
                          "write only Sadhguru's Gujarati text to <name>_ForDubbing.txt for ElevenLabs")
     ap.add_argument("--all-speakers", action="store_true",
                     help="with --dub-text: keep the audience lines too")
+    ap.add_argument("--dubfit", action="store_true",
+                    help="inputs are Gujarati proofreading documents (.docx, with <name>_transcript.json "
+                         "in the same folder): fit them to Sadhguru's timing (<name>_DubFit.docx)")
+    ap.add_argument("--dubfit-prompt", choices=list(DUBFIT_PROMPTS), default="v2",
+                    help="with --dubfit: v2 (long scripts, default) or v1 (the original prompt)")
+    ap.add_argument("--sps", type=float, help="with --dubfit: the voice's Gujarati syllables per second")
+    ap.add_argument("--voice", help="ElevenLabs voice name or id (for --measure-voice, or the saved speed for --dubfit)")
+    ap.add_argument("--tts-model", default=TTS_MODELS[0], choices=TTS_MODELS, help="ElevenLabs model (default eleven_v4)")
+    ap.add_argument("--measure-voice", action="store_true",
+                    help="measure --voice's speed (syllables/sec, about 300 characters of credit) and save it")
     a = ap.parse_args()
+    if a.measure_voice or (a.dubfit and a.voice):
+        vs = list_voices()
+        hit = [v for v in vs if a.voice and (a.voice == v[1] or a.voice.lower() == v[0].lower())] or \
+              [v for v in vs if a.voice and a.voice.lower() in v[0].lower()]
+        if not hit:
+            ap.error(f"voice '{a.voice}' not found in your ElevenLabs account")
+        vname, vid, _l = hit[0]
+        key = voice_speed_key(vid, a.tts_model)
+        if a.measure_voice:
+            print(f"Measuring {vname} ({a.tts_model})…")
+            sps = measure_voice_speed(vid, a.tts_model)
+            allsp = _load_settings().get("voice_speeds") or {}
+            allsp[key] = {"name": vname, "sps": round(sps, 3), "how": "measured", "date": time.strftime("%Y-%m-%d")}
+            _save_settings(voice_speeds=allsp)
+            print(f"{vname}: {sps:.2f} syllables/sec (saved)")
+            if not a.dubfit:
+                sys.exit(0)
+        saved = (_load_settings().get("voice_speeds") or {}).get(key)
+        if not a.sps and saved:
+            a.sps = saved["sps"]
+        a.voice = f"{vname} ({a.tts_model})"
+    if a.dubfit:
+        if not a.sps:
+            ap.error("--dubfit needs --sps N, or --voice with a measured speed")
+        for f in a.inputs:
+            print(f"=== Dub Fit: {os.path.basename(f)} ===")
+            run_dub_fit(f, a.sps, model=a.model if hasattr(a, "model") else None,
+                        voice_desc=a.voice or "", thinking=a.thinking, prompt_ver=a.dubfit_prompt)
+        return
     if a.test_gateway:
         res = test_gateways()
         sys.exit(0 if all(res.values()) else 1)
@@ -3068,9 +4732,11 @@ def main():
         ap.error("give at least one input file")
     if a.dub_text:
         for f in a.inputs:
-            out, text, skipped = dubbing_text_from_doc(f, sadhguru_only=not a.all_speakers)
+            out, text, skipped, others = dubbing_text_from_doc(f, sadhguru_only=not a.all_speakers)
             print(f"{os.path.basename(f)} → {out}  ({text.count(chr(10) * 2) + 1} paragraphs"
                   + (f", {skipped} audience line(s) left out)" if skipped else ")"))
+            for op, sp, k in others:
+                print(f"    {sp} ({k} lines) → {op}")
         return
     if a.sheet_only:
         bad = 0
@@ -3081,7 +4747,7 @@ def main():
                 bad += 1
                 print(f"ERROR ({os.path.basename(f)}): {e}")
         sys.exit(1 if bad else 0)
-    problems = check_setup(a.mode, not a.no_proofing, a.gateway)
+    problems = check_setup(a.mode, not a.no_proofing, a.gateway, a.prompts)
     if problems:
         sys.exit("Fix these first:\n  • " + "\n  • ".join(problems))
     failed = 0
@@ -3090,7 +4756,7 @@ def main():
         try:
             run_pipeline(f, a.mode, a.model, a.keep_intermediate, not a.no_proofing,
                          thinking=a.thinking, reuse=not a.no_reuse, out_dir=a.out_dir,
-                         gateway=a.gateway, make_sheet=not a.no_sheet,
+                         gateway=a.gateway, make_sheet=not a.no_sheet, prompts=a.prompts,
                          thr_db=a.threshold, hys_db=a.hysteresis, min_ms=a.min_silence)
         except Exception as e:
             failed += 1
